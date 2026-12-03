@@ -6297,74 +6297,11 @@ class _CubeStorageHubTabState extends State<CubeStorageHubTab> {
   int _subTabIndex = 0;
 
   int _computeNeededCount() {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final upcomingLogs = widget.mealLogs.where((l) {
-      final logDay = DateTime(l.time.year, l.time.month, l.time.day);
-      return logDay.isAfter(today) || (logDay.isAtSameMomentAs(today) && l.isPlanned);
-    }).toList();
-
-    // 1. 모든 고유 대표 식재료(Canonical Base) 수집 (알레르기 테스트 제외)
-    Set<String> allBases = {};
-    for (var c in widget.cubes) {
-      if (c.name.contains('알러지') || c.name.contains('알레르기')) continue;
-      final b = getCanonicalBaseIngredient(c.name);
-      if (b.isNotEmpty) allBases.add(b);
-    }
-    for (var l in upcomingLogs) {
-      for (var ing in l.ingredients) {
-        if (ing.contains('알러지') || ing.contains('알레르기')) continue;
-        final b = getCanonicalBaseIngredient(ing);
-        if (b.isNotEmpty) allBases.add(b);
-      }
-    }
-
-    int count = 0;
-    for (var base in allBases) {
-      final matchingCubes = widget.cubes.where((c) => getCanonicalBaseIngredient(c.name) == base).toList();
-      final totalOwnedQty = matchingCubes
-          .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
-          .fold(0, (sum, c) => sum + c.quantity);
-
-      bool hasWeightShortage = false;
-      final Map<int, int> neededByW = {};
-      for (final l in upcomingLogs) {
-        for (final mc in matchingCubes) {
-          final cnt = l.cubeUsage[mc.id] ?? 0;
-          if (cnt > 0) {
-            final reqW = l.cubeWeights[mc.id] ?? mc.unitWeight;
-            neededByW[reqW] = (neededByW[reqW] ?? 0) + cnt;
-          }
-        }
-      }
-      for (final entry in neededByW.entries) {
-        final ownedForW = matchingCubes
-            .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
-            .fold(0, (s, c) => s + c.quantityForWeight(entry.key));
-        if (ownedForW < entry.value) {
-          hasWeightShortage = true;
-          break;
-        }
-      }
-
-      if (totalOwnedQty <= 3 || hasWeightShortage) {
-        count++;
-      } else {
-        // 잔여 4개 이상이어도 예정된 식단에서 모두 소진되는지 시뮬레이션
-        int simulated = totalOwnedQty;
-        for (var l in upcomingLogs) {
-          final uses = l.ingredients.where((ing) => getCanonicalBaseIngredient(ing) == base).length;
-          if (uses > 0) {
-            simulated -= uses;
-            if (simulated < 1) {
-              count++;
-              break;
-            }
-          }
-        }
-      }
-    }
-    return count;
+    return RestockPlanTab.computeItems(
+      cubes: widget.cubes,
+      mealLogs: widget.mealLogs,
+      triedIngredients: widget.triedIngredients,
+    ).length;
   }
 
   @override
@@ -7747,6 +7684,264 @@ class RestockPlanTab extends StatefulWidget {
     this.onDeletePlannedTopping,
   });
 
+  /// 제작이 급한 순서대로 제작 필요 목록 계산 (보관함 배지 개수와 100% 동일 로직 공유)
+  static List<_PlanDisplayItem> computeItems({
+    required List<CubeItem> cubes,
+    required List<MealLog> mealLogs,
+    required List<TriedIngredient> triedIngredients,
+  }) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+
+    final upcomingLogs = mealLogs.where((l) {
+      final logDay = DateTime(l.time.year, l.time.month, l.time.day);
+      final isFutureDay = logDay.isAfter(today);
+      final isTodayUncompleted = logDay.isAtSameMomentAs(today) && l.isPlanned;
+      return isFutureDay || isTodayUncompleted;
+    }).toList()
+      ..sort((a, b) => a.time.compareTo(b.time));
+
+    Set<String> allBases = {};
+    for (var c in cubes) {
+      if (c.name.contains('알러지') || c.name.contains('알레르기')) continue;
+      final b = getCanonicalBaseIngredient(c.name);
+      if (b.isNotEmpty) allBases.add(b);
+    }
+    for (var l in upcomingLogs) {
+      for (var ing in l.ingredients) {
+        if (ing.contains('알러지') || ing.contains('알레르기')) continue;
+        final b = getCanonicalBaseIngredient(ing);
+        if (b.isNotEmpty) allBases.add(b);
+      }
+    }
+
+    int dayDiff(DateTime dt) => DateTime(dt.year, dt.month, dt.day).difference(today).inDays;
+
+    List<_PlanDisplayItem> items = [];
+
+    for (var base in allBases) {
+      final matchingCubes = cubes.where((c) => getCanonicalBaseIngredient(c.name) == base).toList();
+      final totalOwnedQty = matchingCubes
+          .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+          .fold(0, (sum, c) => sum + c.quantity);
+
+      final List<MealLog> matchedLogs = [];
+      for (var l in upcomingLogs) {
+        final usesByBase = l.ingredients.any((ing) => getCanonicalBaseIngredient(ing) == base);
+        final usesById = matchingCubes.any((c) => (l.cubeUsage[c.id] ?? 0) > 0);
+        if (usesByBase || usesById) {
+          matchedLogs.add(l);
+        }
+      }
+
+      int usageInLog(MealLog l) {
+        int sumUsage = 0;
+        for (final mc in matchingCubes) {
+          sumUsage += (l.cubeUsage[mc.id] ?? 0);
+        }
+        if (sumUsage > 0) return sumUsage;
+        int byIng = 0;
+        for (final ing in l.ingredients) {
+          if (getCanonicalBaseIngredient(ing) == base) {
+            final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+            byIng += mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
+          }
+        }
+        return byIng;
+      }
+
+      final isFirst = !checkIsTriedIngredient(
+        name: base,
+        triedIngredients: triedIngredients,
+        mealLogs: mealLogs,
+        cubes: cubes,
+      );
+
+      final category = matchingCubes.isNotEmpty ? matchingCubes.first.category : guessCategoryByName(base);
+      final defaultWeight = matchingCubes.isNotEmpty ? matchingCubes.first.unitWeight : 10;
+      final recentSubOption = matchingCubes.isNotEmpty ? matchingCubes.first.subOption : '';
+
+      // 1) 식단 계획에서 명시적으로 지정된 '미보유 증량 용량(cubeWeights)' 감지
+      final Map<int, int> explicitUpgradeNeed = {};
+      final Map<int, DateTime> explicitUpgradeFirstDate = {};
+      for (final l in matchedLogs) {
+        for (final mc in matchingCubes) {
+          final cnt = l.cubeUsage[mc.id] ?? 0;
+          if (cnt > 0 && l.cubeWeights.containsKey(mc.id)) {
+            final reqW = l.cubeWeights[mc.id]!;
+            final ownedForW = matchingCubes
+                .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+                .fold(0, (s, c) => s + c.quantityForWeight(reqW));
+            if (ownedForW == 0 && totalOwnedQty > 0) {
+              explicitUpgradeNeed[reqW] = (explicitUpgradeNeed[reqW] ?? 0) + cnt;
+              explicitUpgradeFirstDate.putIfAbsent(reqW, () => l.time);
+            }
+          }
+        }
+      }
+
+      bool addedUpgrade = false;
+      for (final entry in explicitUpgradeNeed.entries) {
+        final reqW = entry.key;
+        final needQty = entry.value;
+        final firstDt = explicitUpgradeFirstDate[reqW]!;
+        final d = dayDiff(firstDt);
+        final dLabel = d <= 0 ? '오늘' : (d == 1 ? '내일' : 'D-$d');
+        final upgradeCube = CubeItem(
+          id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_$reqW',
+          name: base,
+          category: category,
+          unitWeight: reqW,
+          quantity: 0,
+          madeDate: DateTime.now(),
+          expireDate: DateTime.now().add(const Duration(days: 14)),
+          subOption: recentSubOption,
+          isPlannedOnly: true,
+        );
+        items.add(_PlanDisplayItem(
+          cube: upgradeCube,
+          urgency: '📈 ${reqW}g 증량 · $dLabel',
+          deadline: '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g × ${needQty}개 제작 필요)',
+          color: const Color(0xFF4F46E5),
+          priorityTier: 0,
+          score: d,
+          ownedQty: 0,
+          isUnowned: true,
+          isFirstTry: isFirst,
+          suggestedQty: needQty,
+        ));
+        addedUpgrade = true;
+      }
+
+      // 기본 대표 용량 (미보유 시 식단에 잡힌 명시 용량 우선)
+      int primaryWeight = defaultWeight;
+      for (final l in matchedLogs) {
+        for (final mc in matchingCubes) {
+          if ((l.cubeUsage[mc.id] ?? 0) > 0 && l.cubeWeights.containsKey(mc.id)) {
+            primaryWeight = l.cubeWeights[mc.id]!;
+            break;
+          }
+        }
+        if (primaryWeight != defaultWeight) break;
+      }
+
+      final representativeCube = CubeItem(
+        id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_${DateTime.now().millisecondsSinceEpoch}',
+        name: base,
+        category: category,
+        unitWeight: primaryWeight,
+        quantity: totalOwnedQty,
+        madeDate: DateTime.now(),
+        expireDate: DateTime.now().add(const Duration(days: 14)),
+        subOption: recentSubOption,
+        isPlannedOnly: totalOwnedQty == 0,
+      );
+
+      // 2) 미보유(0개)
+      if (totalOwnedQty == 0) {
+        final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
+        final totalNeedQty = matchedLogs.fold(0, (s, l) => s + usageInLog(l));
+        if (nextUse != null) {
+          final d = dayDiff(nextUse);
+          final urgLabel = d <= 0 ? '🔥 오늘 필요' : (d == 1 ? '🔥 내일 필요' : '📅 D-$d 필요');
+          items.add(_PlanDisplayItem(
+            cube: representativeCube,
+            urgency: urgLabel,
+            deadline: '${nextUse.month}월 ${nextUse.day}일 식단 예정 (${primaryWeight}g × ${totalNeedQty}개 필요)',
+            color: d <= 1 ? const Color(0xFFE53935) : const Color(0xFFEA580C),
+            priorityTier: 0,
+            score: d,
+            ownedQty: 0,
+            isUnowned: true,
+            isFirstTry: isFirst,
+            suggestedQty: totalNeedQty > 0 ? totalNeedQty : null,
+          ));
+        } else {
+          items.add(_PlanDisplayItem(
+            cube: representativeCube,
+            urgency: '예정 없음',
+            deadline: '재고 0개 · 예정된 식단 없음',
+            color: const Color(0xFF94A3B8),
+            priorityTier: 3,
+            score: 9999,
+            ownedQty: 0,
+            isUnowned: true,
+            isFirstTry: isFirst,
+          ));
+        }
+        continue;
+      }
+
+      if (addedUpgrade) continue;
+
+      // 3) 보유 중(1개 이상): 예정 식단에서 실제로 부족(< 0)이 발생하는 날 시뮬레이션
+      int simulated = totalOwnedQty;
+      DateTime? shortageDate;
+      for (final l in matchedLogs) {
+        final use = usageInLog(l);
+        if (use > 0) {
+          simulated -= use;
+          if (simulated < 0 && shortageDate == null) {
+            shortageDate = l.time;
+          }
+        }
+      }
+      final lackQty = simulated < 0 ? -simulated : 0;
+
+      if (shortageDate != null) {
+        final d = dayDiff(shortageDate);
+        final urgLabel = d <= 0 ? '🔥 오늘 부족' : (d == 1 ? '🔥 내일 부족' : '⚡ D-$d 부족');
+        items.add(_PlanDisplayItem(
+          cube: representativeCube,
+          urgency: urgLabel,
+          deadline: '${shortageDate.month}월 ${shortageDate.day}일 부족 예정 (잔여 ${totalOwnedQty}개 · ${lackQty}개 부족)',
+          color: d <= 2 ? const Color(0xFFE53935) : const Color(0xFFD97706),
+          priorityTier: d <= 2 ? 0 : 1,
+          score: d,
+          ownedQty: totalOwnedQty,
+          isUnowned: false,
+          isFirstTry: isFirst,
+          suggestedQty: lackQty,
+        ));
+        continue;
+      }
+
+      // 4) 당장 식단상 부족하진 않지만 잔여 3개 이하로 여유가 적은 경우
+      if (totalOwnedQty <= 3) {
+        final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
+        final d = nextUse != null ? dayDiff(nextUse) : 500;
+        items.add(_PlanDisplayItem(
+          cube: representativeCube,
+          urgency: '⚠️ 잔여 ${totalOwnedQty}개',
+          deadline: nextUse != null
+              ? '${nextUse.month}월 ${nextUse.day}일 식단 예정 (잔여 ${totalOwnedQty}개 · 미리 제작 권장)'
+              : '보관함 잔여 ${totalOwnedQty}개 (미리 제작 권장)',
+          color: const Color(0xFFF59E0B),
+          priorityTier: 2,
+          score: d,
+          ownedQty: totalOwnedQty,
+          isUnowned: false,
+          isFirstTry: isFirst,
+        ));
+      }
+      // 잔여 4개 이상이고 예정 식단으로도 부족하지 않은 여유 큐브는 제작 필요 목록에 표시하지 않음!
+    }
+
+    // 제작이 급한 순서대로 정렬:
+    // 1순위: 긴급 등급 (0: 당장 필요/증량/2일내 부족 -> 1: 3일+ 부족 예정 -> 2: 잔여 3개 이하 -> 3: 예정 없는 0개)
+    // 2순위: 실제 필요/부족 날짜가 가장 빠른 순 (D-0 -> D-1 -> D-2 ...)
+    // 3순위: 잔여 수량이 적은 순 (0개 -> 1개 -> 2개 -> 3개)
+    items.sort((a, b) {
+      final tierCmp = a.priorityTier.compareTo(b.priorityTier);
+      if (tierCmp != 0) return tierCmp;
+      final scoreCmp = a.score.compareTo(b.score);
+      if (scoreCmp != 0) return scoreCmp;
+      return a.ownedQty.compareTo(b.ownedQty);
+    });
+
+    return items;
+  }
+
   @override
   State<RestockPlanTab> createState() => _RestockPlanTabState();
 }
@@ -8179,226 +8374,11 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
 
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-
-    final upcomingLogs = widget.mealLogs.where((l) {
-      final logDay = DateTime(l.time.year, l.time.month, l.time.day);
-      final isFutureDay = logDay.isAfter(today);
-      final isTodayUncompleted = logDay.isAtSameMomentAs(today) && l.isPlanned;
-      return isFutureDay || isTodayUncompleted;
-    }).toList()..sort((a, b) => a.time.compareTo(b.time));
-
-    // 1. 모든 고유 대표 식재료(Canonical Base) 수집 (알레르기 테스트 제외)
-    Set<String> allBases = {};
-    for (var c in widget.cubes) {
-      if (c.name.contains('알러지') || c.name.contains('알레르기')) continue;
-      final b = getCanonicalBaseIngredient(c.name);
-      if (b.isNotEmpty) allBases.add(b);
-    }
-    for (var l in upcomingLogs) {
-      for (var ing in l.ingredients) {
-        if (ing.contains('알러지') || ing.contains('알레르기')) continue;
-        final b = getCanonicalBaseIngredient(ing);
-        if (b.isNotEmpty) allBases.add(b);
-      }
-    }
-
-    List<_PlanDisplayItem> items = [];
-
-    for (var base in allBases) {
-      final matchingCubes = widget.cubes.where((c) => getCanonicalBaseIngredient(c.name) == base).toList();
-      final totalOwnedQty = matchingCubes
-          .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
-          .fold(0, (sum, c) => sum + c.quantity);
-
-      List<MealLog> matchedLogs = [];
-      for (var l in upcomingLogs) {
-        final usesByBase = l.ingredients.any((ing) => getCanonicalBaseIngredient(ing) == base);
-        final usesById = matchingCubes.any((c) => l.cubeUsage.containsKey(c.id));
-        if (usesByBase || usesById) {
-          matchedLogs.add(l);
-        }
-      }
-
-      final isFirst = !checkIsTriedIngredient(
-        name: base,
-        triedIngredients: widget.triedIngredients,
-        mealLogs: widget.mealLogs,
-        cubes: widget.cubes,
-      );
-
-      final category = matchingCubes.isNotEmpty ? matchingCubes.first.category : guessCategoryByName(base);
-      final defaultWeight = matchingCubes.isNotEmpty ? matchingCubes.first.unitWeight : 10;
-      final recentSubOption = matchingCubes.isNotEmpty ? matchingCubes.first.subOption : '';
-
-      // 다가오는 식단에서 요청된 용량(g)별 필요 수량 및 최초 날짜 집계 (예: 15g 증량 예정 감지)
-      final Map<int, int> plannedNeededByWeight = {};
-      final Map<int, DateTime> firstDateByWeight = {};
-      for (final l in matchedLogs) {
-        bool countedFromUsage = false;
-        for (final mc in matchingCubes) {
-          final cnt = l.cubeUsage[mc.id] ?? 0;
-          if (cnt > 0) {
-            final reqW = l.cubeWeights[mc.id] ?? mc.unitWeight;
-            plannedNeededByWeight[reqW] = (plannedNeededByWeight[reqW] ?? 0) + cnt;
-            firstDateByWeight.putIfAbsent(reqW, () => l.time);
-            countedFromUsage = true;
-          }
-        }
-        if (!countedFromUsage) {
-          for (final ing in l.ingredients) {
-            if (getCanonicalBaseIngredient(ing) == base) {
-              final mG = RegExp(r'(\d+)g').firstMatch(ing);
-              final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
-              final cnt = mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
-              final totG = mG != null ? (int.tryParse(mG.group(1)!) ?? defaultWeight) : defaultWeight;
-              final reqW = cnt > 0 ? (totG ~/ cnt) : defaultWeight;
-              plannedNeededByWeight[reqW] = (plannedNeededByWeight[reqW] ?? 0) + cnt;
-              firstDateByWeight.putIfAbsent(reqW, () => l.time);
-            }
-          }
-        }
-      }
-
-      // 기존에 다른 용량은 보유하고 있어도, 식단에 '증량 예정 용량(미보유)'이 잡혀있으면 우선 제작 필요 항목으로 표시!
-      bool addedWeightSpecificUpgrade = false;
-      if (totalOwnedQty > 0 && plannedNeededByWeight.isNotEmpty) {
-        for (final entry in plannedNeededByWeight.entries) {
-          final reqW = entry.key;
-          final needQty = entry.value;
-          final ownedForW = matchingCubes
-              .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
-              .fold(0, (s, c) => s + c.quantityForWeight(reqW));
-          if (ownedForW < needQty) {
-            final firstDt = firstDateByWeight[reqW]!;
-            final isUpgrade = ownedForW == 0 && matchingCubes.any((c) => c.quantity > 0 && c.unitWeight != reqW);
-            final lackQty = needQty - ownedForW;
-            final upgradeCube = CubeItem(
-              id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_$reqW',
-              name: base,
-              category: category,
-              unitWeight: reqW,
-              quantity: ownedForW,
-              madeDate: DateTime.now(),
-              expireDate: DateTime.now().add(const Duration(days: 14)),
-              subOption: recentSubOption,
-              isPlannedOnly: ownedForW == 0,
-            );
-            items.add(_PlanDisplayItem(
-              cube: upgradeCube,
-              urgency: isUpgrade ? '${reqW}g 증량 예정' : '${reqW}g 부족',
-              deadline: isUpgrade
-                  ? '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g × ${lackQty}개 제작 필요)'
-                  : '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g 잔여 ${ownedForW}개 · ${lackQty}개 부족)',
-              color: isUpgrade ? const Color(0xFF4F46E5) : const Color(0xFFE53935),
-              score: firstDt.difference(today).inDays,
-              isUnowned: ownedForW == 0,
-              isFirstTry: isFirst,
-              suggestedQty: lackQty,
-            ));
-            addedWeightSpecificUpgrade = true;
-          }
-        }
-      }
-
-      final primaryWeight = plannedNeededByWeight.isNotEmpty ? plannedNeededByWeight.keys.first : defaultWeight;
-      final representativeCube = CubeItem(
-        id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_${DateTime.now().millisecondsSinceEpoch}',
-        name: base,
-        category: category,
-        unitWeight: primaryWeight,
-        quantity: totalOwnedQty,
-        madeDate: DateTime.now(),
-        expireDate: DateTime.now().add(const Duration(days: 14)),
-        subOption: recentSubOption,
-        isPlannedOnly: totalOwnedQty == 0,
-      );
-
-      if (totalOwnedQty == 0) {
-        final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
-        final totalNeedQty = plannedNeededByWeight.values.fold(0, (s, v) => s + v);
-        final dl = nextUse != null
-            ? '${nextUse.month}월 ${nextUse.day}일 식단 예정 (${primaryWeight}g${totalNeedQty > 0 ? " × $totalNeedQty개" : ""} 필요)'
-            : '식단 예정 없음';
-        items.add(_PlanDisplayItem(
-          cube: representativeCube,
-          urgency: matchingCubes.any((c) => !c.isPlannedOnly) ? '재고 소진' : '식단 예정',
-          deadline: dl,
-          color: const Color(0xFFE53935),
-          score: nextUse != null ? nextUse.difference(today).inDays : 900,
-          isUnowned: true,
-          isFirstTry: isFirst,
-          suggestedQty: totalNeedQty > 0 ? totalNeedQty : null,
-        ));
-        continue;
-      }
-
-      if (addedWeightSpecificUpgrade) continue;
-
-      if (totalOwnedQty <= 3) {
-        int simulated = totalOwnedQty;
-        DateTime? outOfStockDate;
-        DateTime? nextUseDate = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
-
-        for (var l in upcomingLogs) {
-          final count = l.ingredients.where((ing) => getCanonicalBaseIngredient(ing) == base).length;
-          if (count > 0) {
-            simulated -= count;
-            if (simulated < 1) {
-              outOfStockDate = l.time;
-              break;
-            }
-          }
-        }
-
-        final deadlineStr = outOfStockDate != null
-            ? '${outOfStockDate.month}월 ${outOfStockDate.day}일 소진 예정 (보관함 잔여 ${totalOwnedQty}개)'
-            : (nextUseDate != null
-                ? '${nextUseDate.month}월 ${nextUseDate.day}일 식단 예정 (보관함 잔여 ${totalOwnedQty}개)'
-                : '보관함 잔여 ${totalOwnedQty}개 (미리 제작 권장)');
-
-        items.add(_PlanDisplayItem(
-          cube: representativeCube,
-          urgency: outOfStockDate != null ? '소진 임박' : '수량 부족 (잔여 ${totalOwnedQty}개)',
-          deadline: deadlineStr,
-          color: outOfStockDate != null ? const Color(0xFFE53935) : const Color(0xFFF59F00),
-          score: outOfStockDate != null
-              ? outOfStockDate.difference(today).inDays
-              : (nextUseDate != null ? nextUseDate.difference(today).inDays : 50),
-          isUnowned: false,
-          isFirstTry: isFirst,
-        ));
-        continue;
-      }
-
-      // totalOwnedQty > 3: check if upcoming logs deplete it
-      int simulated = totalOwnedQty;
-      DateTime? outOfStockDate;
-      for (var l in upcomingLogs) {
-        final count = l.ingredients.where((ing) => getCanonicalBaseIngredient(ing) == base).length;
-        if (count > 0) {
-          simulated -= count;
-          if (simulated < 1) {
-            outOfStockDate = l.time;
-            break;
-          }
-        }
-      }
-      if (outOfStockDate != null) {
-        items.add(_PlanDisplayItem(
-          cube: representativeCube,
-          urgency: '소진 예정',
-          deadline: '${outOfStockDate.month}월 ${outOfStockDate.day}일 소진 예정 (보관함 잔여 ${totalOwnedQty}개)',
-          color: const Color(0xFFE53935),
-          score: outOfStockDate.difference(today).inDays,
-          isUnowned: false,
-          isFirstTry: isFirst,
-        ));
-      }
-    }
-
-    items.sort((a, b) => a.score.compareTo(b.score));
+    final items = RestockPlanTab.computeItems(
+      cubes: widget.cubes,
+      mealLogs: widget.mealLogs,
+      triedIngredients: widget.triedIngredients,
+    );
 
     final filteredItems = items.where((i) {
       if (_filter == RestockFilter.owned) return !i.isUnowned;
@@ -8438,7 +8418,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                   children: [
                     Text('총 ${filteredItems.length}가지 큐브 제작 필요', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF0F172A))),
                     const SizedBox(height: 1),
-                    const Text('예정된 식단 일정순 자동 정렬', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
+                    const Text('제작이 급한 순서대로 자동 정렬 (필요·부족일 기준)', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
                   ],
                 ),
                 if (filteredItems.isNotEmpty)
@@ -8521,21 +8501,21 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                                 ),
                                               ),
                                             ),
-                                            if (item.urgency != null && item.urgency!.contains('증량')) ...[
+                                            if (item.urgency != null && item.urgency!.isNotEmpty) ...[
                                               const SizedBox(width: 5),
                                               Container(
                                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                                                 decoration: BoxDecoration(
-                                                  color: const Color(0xFFEEF2FF),
+                                                  color: item.color.withOpacity(0.12),
                                                   borderRadius: BorderRadius.circular(8),
-                                                  border: Border.all(color: const Color(0xFFC7D2FE)),
+                                                  border: Border.all(color: item.color.withOpacity(0.35)),
                                                 ),
                                                 child: Text(
                                                   item.urgency!,
-                                                  style: const TextStyle(
+                                                  style: TextStyle(
                                                     fontSize: 9,
                                                     fontWeight: FontWeight.w800,
-                                                    color: Color(0xFF4338CA),
+                                                    color: item.color,
                                                   ),
                                                 ),
                                               ),
@@ -8635,7 +8615,9 @@ class _PlanDisplayItem {
   final String? urgency;
   final String deadline;
   final Color color;
+  final int priorityTier;
   final int score;
+  final int ownedQty;
   final bool isUnowned;
   final bool isFirstTry;
   final int? suggestedQty;
@@ -8645,7 +8627,9 @@ class _PlanDisplayItem {
     this.urgency,
     required this.deadline,
     required this.color,
+    required this.priorityTier,
     required this.score,
+    required this.ownedQty,
     required this.isUnowned,
     required this.isFirstTry,
     this.suggestedQty,
