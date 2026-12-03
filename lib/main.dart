@@ -487,6 +487,48 @@ class TriedIngredient {
   }
 }
 
+class CubeBatch {
+  int unitWeight;
+  int quantity;
+  DateTime madeDate;
+  DateTime expireDate;
+
+  CubeBatch({
+    required this.unitWeight,
+    required this.quantity,
+    required this.madeDate,
+    required this.expireDate,
+  });
+
+  int get daysRemaining {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    return DateTime(expireDate.year, expireDate.month, expireDate.day).difference(today).inDays;
+  }
+
+  String get dDayText {
+    if (quantity <= 0) return '미보유';
+    final d = daysRemaining;
+    if (d < 0) return '만료(D+${-d})';
+    if (d == 0) return 'D-Day';
+    return 'D-$d';
+  }
+
+  Map<String, dynamic> toJson() => {
+        'unitWeight': unitWeight,
+        'quantity': quantity,
+        'madeDate': madeDate.toIso8601String(),
+        'expireDate': expireDate.toIso8601String(),
+      };
+
+  factory CubeBatch.fromJson(Map<String, dynamic> j) => CubeBatch(
+        unitWeight: (j['unitWeight'] as num).toInt(),
+        quantity: (j['quantity'] as num).toInt(),
+        madeDate: DateTime.parse(j['madeDate']),
+        expireDate: DateTime.parse(j['expireDate']),
+      );
+}
+
 class CubeItem {
   final String id;
   String name;
@@ -498,6 +540,7 @@ class CubeItem {
   String subOption;
   bool isPlannedOnly;
   int createdAt;
+  List<CubeBatch> batches;
 
   CubeItem({
     required this.id,
@@ -510,7 +553,146 @@ class CubeItem {
     this.subOption = '',
     this.isPlannedOnly = false,
     int? createdAt,
-  }) : createdAt = createdAt ?? DateTime.now().millisecondsSinceEpoch;
+    List<CubeBatch>? batches,
+  })  : createdAt = createdAt ?? DateTime.now().millisecondsSinceEpoch,
+        batches = batches != null
+            ? List<CubeBatch>.from(batches)
+            : (!isPlannedOnly && quantity > 0
+                ? [
+                    CubeBatch(
+                      unitWeight: unitWeight,
+                      quantity: quantity,
+                      madeDate: madeDate,
+                      expireDate: expireDate,
+                    )
+                  ]
+                : []) {
+    if (this.batches.isNotEmpty) {
+      syncSummaryFromBatches();
+    }
+  }
+
+  List<CubeBatch> get activeBatches => batches.where((b) => b.quantity > 0).toList();
+
+  bool get hasMultipleWeights => activeBatches.length > 1;
+
+  int get totalGrams {
+    if (batches.isNotEmpty) {
+      return batches.fold(0, (sum, b) => sum + b.unitWeight * b.quantity);
+    }
+    return unitWeight * quantity;
+  }
+
+  int quantityForWeight(int w) {
+    if (batches.isNotEmpty) {
+      return batches.where((b) => b.unitWeight == w).fold(0, (s, b) => s + b.quantity);
+    }
+    return (!isPlannedOnly && unitWeight == w) ? quantity : 0;
+  }
+
+  void syncSummaryFromBatches() {
+    batches.removeWhere((b) => b.quantity <= 0);
+    batches.sort((a, b) {
+      final expCmp = a.expireDate.compareTo(b.expireDate);
+      if (expCmp != 0) return expCmp;
+      final madeCmp = a.madeDate.compareTo(b.madeDate);
+      if (madeCmp != 0) return madeCmp;
+      return a.unitWeight.compareTo(b.unitWeight);
+    });
+
+    if (batches.isNotEmpty) {
+      quantity = batches.fold(0, (s, b) => s + b.quantity);
+      unitWeight = batches.first.unitWeight;
+      madeDate = batches.first.madeDate;
+      expireDate = batches.first.expireDate;
+      isPlannedOnly = false;
+    } else {
+      quantity = 0;
+    }
+  }
+
+  /// 용량이 같으면 합산, 용량이 다르면 단일 카드 내 별도 묶음으로 구분 보관
+  void addOrMergeBatch(
+    int w,
+    int q,
+    DateTime md,
+    DateTime exp, {
+    bool replaceExisting = false,
+  }) {
+    if (q <= 0) return;
+    if (replaceExisting) {
+      batches = [
+        CubeBatch(unitWeight: w, quantity: q, madeDate: md, expireDate: exp),
+      ];
+    } else {
+      // 기존에 batches가 비어 있지만 실보유 재고가 남아있던 레거시 상태 보정
+      if (batches.isEmpty && !isPlannedOnly && quantity > 0) {
+        batches.add(CubeBatch(
+          unitWeight: unitWeight,
+          quantity: quantity,
+          madeDate: madeDate,
+          expireDate: expireDate,
+        ));
+      }
+      final idx = batches.indexWhere((b) => b.unitWeight == w);
+      if (idx != -1) {
+        batches[idx].quantity += q;
+        batches[idx].madeDate = md;
+        batches[idx].expireDate = exp;
+      } else {
+        batches.add(CubeBatch(unitWeight: w, quantity: q, madeDate: md, expireDate: exp));
+      }
+    }
+    syncSummaryFromBatches();
+  }
+
+  /// 수량 증감: 차감 시 targetWeight 지정되면 해당 용량에서 우선 차감, 미지정 시 선입선출(FIFO) 차감
+  void adjustQuantity(int delta, {int? targetWeight}) {
+    if (delta == 0) return;
+    if (batches.isEmpty && !isPlannedOnly && quantity > 0) {
+      batches.add(CubeBatch(
+        unitWeight: unitWeight,
+        quantity: quantity,
+        madeDate: madeDate,
+        expireDate: expireDate,
+      ));
+    }
+
+    if (delta > 0) {
+      final idx = targetWeight != null
+          ? batches.indexWhere((b) => b.unitWeight == targetWeight)
+          : (batches.isNotEmpty ? batches.length - 1 : -1);
+      if (idx != -1) {
+        batches[idx].quantity += delta;
+      } else {
+        batches.add(CubeBatch(
+          unitWeight: targetWeight ?? unitWeight,
+          quantity: delta,
+          madeDate: madeDate,
+          expireDate: expireDate,
+        ));
+      }
+      syncSummaryFromBatches();
+      return;
+    }
+
+    int remainToDeduct = -delta;
+    if (targetWeight != null) {
+      final idx = batches.indexWhere((b) => b.unitWeight == targetWeight);
+      if (idx != -1) {
+        final take = remainToDeduct > batches[idx].quantity ? batches[idx].quantity : remainToDeduct;
+        batches[idx].quantity -= take;
+        remainToDeduct -= take;
+      }
+    }
+    // 남은 차감량은 가장 먼저 만료되는(오래된) 묶음부터 선입선출 차감
+    for (int i = 0; i < batches.length && remainToDeduct > 0; i++) {
+      final take = remainToDeduct > batches[i].quantity ? batches[i].quantity : remainToDeduct;
+      batches[i].quantity -= take;
+      remainToDeduct -= take;
+    }
+    syncSummaryFromBatches();
+  }
 
   String get displayName => subOption.isNotEmpty ? '$name ($subOption)' : name;
 
@@ -556,6 +738,7 @@ class CubeItem {
         'subOption': subOption,
         'isPlannedOnly': isPlannedOnly,
         'createdAt': createdAt,
+        'batches': batches.map((b) => b.toJson()).toList(),
       };
 
   factory CubeItem.fromJson(Map<String, dynamic> j) {
@@ -566,17 +749,24 @@ class CubeItem {
       rawName = match.group(1)!.trim();
       subOpt = match.group(2)!.trim();
     }
+    List<CubeBatch>? parsedBatches;
+    if (j['batches'] is List) {
+      parsedBatches = (j['batches'] as List)
+          .map((e) => CubeBatch.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    }
     return CubeItem(
       id: j['id'],
       name: rawName,
       category: FoodCategory.fromLabel(j['category']),
-      unitWeight: j['unitWeight'],
-      quantity: j['quantity'],
+      unitWeight: (j['unitWeight'] as num).toInt(),
+      quantity: (j['quantity'] as num).toInt(),
       madeDate: DateTime.parse(j['madeDate']),
       expireDate: DateTime.parse(j['expireDate']),
       subOption: subOpt,
       isPlannedOnly: j['isPlannedOnly'] ?? false,
       createdAt: j['createdAt'],
+      batches: parsedBatches,
     );
   }
 }
@@ -587,6 +777,7 @@ class MealLog {
   DateTime time;
   List<String> ingredients;
   Map<String, int> cubeUsage;
+  Map<String, int> cubeWeights;
   int totalGrams;
   String reaction;
   bool isPlanned;
@@ -599,12 +790,13 @@ class MealLog {
     required this.time,
     required this.ingredients,
     required this.cubeUsage,
+    Map<String, int>? cubeWeights,
     required this.totalGrams,
     required this.reaction,
     required this.isPlanned,
     this.allergyTestItem,
     this.allergyTestStatus,
-  });
+  }) : cubeWeights = cubeWeights ?? {};
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -612,6 +804,7 @@ class MealLog {
         'time': time.toIso8601String(),
         'ingredients': ingredients,
         'cubeUsage': cubeUsage,
+        if (cubeWeights.isNotEmpty) 'cubeWeights': cubeWeights,
         'totalGrams': totalGrams,
         'reaction': reaction,
         'isPlanned': isPlanned,
@@ -625,6 +818,7 @@ class MealLog {
         time: DateTime.parse(j['time']),
         ingredients: List<String>.from(j['ingredients']),
         cubeUsage: Map<String, int>.from(j['cubeUsage'] ?? {}),
+        cubeWeights: Map<String, int>.from(j['cubeWeights'] ?? {}),
         totalGrams: j['totalGrams'],
         reaction: j['reaction'],
         isPlanned: j['isPlanned'] ?? false,
@@ -836,7 +1030,13 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           item.subOption == c.subOption &&
           item.isPlannedOnly == c.isPlannedOnly);
       if (existingIdx != -1) {
-        cleanCubes[existingIdx].quantity += c.quantity;
+        if (c.batches.isNotEmpty) {
+          for (final b in c.batches) {
+            cleanCubes[existingIdx].addOrMergeBatch(b.unitWeight, b.quantity, b.madeDate, b.expireDate);
+          }
+        } else if (c.quantity > 0) {
+          cleanCubes[existingIdx].addOrMergeBatch(c.unitWeight, c.quantity, c.madeDate, c.expireDate);
+        }
         changed = true;
       } else {
         cleanCubes.add(c);
@@ -1058,7 +1258,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   void _extendCubeExpiry(CubeItem cube, int addDays) {
     setState(() {
-      cube.expireDate = cube.expireDate.add(Duration(days: addDays));
+      if (cube.batches.isNotEmpty) {
+        cube.batches.first.expireDate = cube.batches.first.expireDate.add(Duration(days: addDays));
+        cube.syncSummaryFromBatches();
+      } else {
+        cube.expireDate = cube.expireDate.add(Duration(days: addDays));
+      }
     });
     _saveData();
     ScaffoldMessenger.of(context).clearSnackBars();
@@ -1072,6 +1277,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   void _handleDiscardOrDeleteCube(CubeItem targetCube, {required bool isDiscardOnly}) {
     final prevQty = targetCube.quantity;
+    final prevBatches = targetCube.batches
+        .map((b) => CubeBatch(
+              unitWeight: b.unitWeight,
+              quantity: b.quantity,
+              madeDate: b.madeDate,
+              expireDate: b.expireDate,
+            ))
+        .toList();
     final deletedIndex = _cubes.indexWhere((c) => c.id == targetCube.id);
     if (deletedIndex == -1) return;
 
@@ -1081,6 +1294,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       }
 
       if (isDiscardOnly) {
+        targetCube.batches.clear();
         targetCube.quantity = 0;
       } else {
         _cubes.removeAt(deletedIndex);
@@ -1093,6 +1307,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           final isUpcoming = logDay.isAfter(today) || (logDay.isAtSameMomentAs(today) && l.isPlanned);
           if (isUpcoming) {
             l.cubeUsage.remove(targetCube.id);
+            l.cubeWeights.remove(targetCube.id);
             l.ingredients.removeWhere((ing) => ing.contains(targetCube.name) || ing.trim().isEmpty);
 
             int newTotal = 0;
@@ -1120,7 +1335,11 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           onPressed: () {
             setState(() {
               if (isDiscardOnly) {
+                targetCube.batches = prevBatches;
                 targetCube.quantity = prevQty;
+                if (targetCube.batches.isNotEmpty) {
+                  targetCube.syncSummaryFromBatches();
+                }
               } else {
                 final insertIdx = deletedIndex.clamp(0, _cubes.length);
                 _cubes.insert(insertIdx, targetCube);
@@ -1247,6 +1466,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     bool pushExpiry = prefs.getBool('push_expiry') ?? true;
     int pushHour = prefs.getInt('push_hour') ?? 9;
     int pushMinute = prefs.getInt('push_minute') ?? 0;
+    NotificationStatusInfo statusInfo = await NotificationService.instance.getStatusInfo();
 
     if (!mounted) return;
 
@@ -1278,6 +1498,67 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // 기기 알림 권한 & 예약 상태 진단 박스
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(11),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  decoration: BoxDecoration(
+                    color: statusInfo.notificationsAllowed ? const Color(0xFFF0FDF4) : const Color(0xFFFFF1F2),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: statusInfo.notificationsAllowed ? const Color(0xFFBBF7D0) : const Color(0xFFFECDD3),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            statusInfo.notificationsAllowed ? '✅ 기기 알림 권한 정상' : '⚠️ 기기 알림 권한 필요',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: statusInfo.notificationsAllowed ? const Color(0xFF166534) : const Color(0xFF9F1239),
+                            ),
+                          ),
+                          Text(
+                            '예약 ${statusInfo.pendingCount}건 (한국시간)',
+                            style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Color(0xFF059669)),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        statusInfo.exactAlarmsAllowed
+                            ? '• 정확한 예약 알람 권한 허용됨 (백그라운드 수신 가능)'
+                            : '• 정확한 예약 알람 권한을 허용하면 지정 시각에 딱 맞춰 도착합니다.',
+                        style: const TextStyle(fontSize: 10.5, color: Color(0xFF475569)),
+                      ),
+                      if (!statusInfo.notificationsAllowed || !statusInfo.exactAlarmsAllowed) ...[
+                        const SizedBox(height: 6),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            icon: const Icon(Icons.verified_user_outlined, size: 14),
+                            label: const Text('알림 / 정확 알람 권한 허용하기', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            ),
+                            onPressed: () async {
+                              await NotificationService.instance.requestPermissionsAgain();
+                              final refreshed = await NotificationService.instance.getStatusInfo();
+                              setDState(() => statusInfo = refreshed);
+                            },
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
                 Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
@@ -1293,7 +1574,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                           const Text('🔔 푸시 알림 수신', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                           const SizedBox(height: 2),
                           Text(
-                            pushEnabled ? '매일 지정된 시간에 스마트 알림' : '알림 수신 끄기',
+                            pushEnabled ? '한국시간 기준 지정 시각에 자동 발송' : '알림 수신 끄기',
                             style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
                           ),
                         ],
@@ -1315,7 +1596,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                     leading: const Icon(Icons.schedule_rounded, color: Color(0xFF475569)),
                     title: const Text('정기 알림 시간', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                     subtitle: Text(
-                      '${pushHour.toString().padLeft(2, '0')}:${pushMinute.toString().padLeft(2, '0')} (하루 1회 요약 알림)',
+                      '${pushHour.toString().padLeft(2, '0')}:${pushMinute.toString().padLeft(2, '0')} (한국시간 · D-1 사전예약 포함)',
                       style: const TextStyle(fontSize: 11),
                     ),
                     trailing: OutlinedButton(
@@ -1339,40 +1620,70 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                     contentPadding: EdgeInsets.zero,
                     activeColor: appPrimaryColor,
                     title: const Text('📦 잔여 큐브 3개 이하 알림', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
-                    subtitle: const Text('보유 큐브가 3개 이하로 줄어들면 제작 알림', style: TextStyle(fontSize: 11)),
+                    subtitle: const Text('보유 큐브가 3개 이하로 줄어들면 제작 알림 (독립 발송)', style: TextStyle(fontSize: 11)),
                     value: pushLowStock,
                     onChanged: (val) => setDState(() => pushLowStock = val ?? true),
                   ),
                   CheckboxListTile(
                     contentPadding: EdgeInsets.zero,
                     activeColor: appPrimaryColor,
-                    title: const Text('⏳ 소비기한 D-1 임박 알림', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
-                    subtitle: const Text('냉동 큐브 만료 1일 전 자동 경고', style: TextStyle(fontSize: 11)),
+                    title: const Text('⏳ 소비기한 D-1 사전 예약 알림', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    subtitle: const Text('앱을 안 열어도 각 큐브 만료 1일 전 자동 알림', style: TextStyle(fontSize: 11)),
                     value: pushExpiry,
                     onChanged: (val) => setDState(() => pushExpiry = val ?? true),
                   ),
                   const Divider(),
                   const SizedBox(height: 6),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.send_rounded, size: 16),
-                      label: const Text('📲 지금 테스트 알림 보내기 (작동 확인)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: appPrimaryColor,
-                        side: BorderSide(color: appPrimaryColor.withOpacity(0.5)),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        padding: const EdgeInsets.symmetric(vertical: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.bolt_rounded, size: 15),
+                          label: const Text('즉시 테스트', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: appPrimaryColor,
+                            side: BorderSide(color: appPrimaryColor.withOpacity(0.5)),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                          ),
+                          onPressed: () async {
+                            await NotificationService.instance.sendTestNotification();
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('🔔 상단 바에 즉시 테스트 알림을 보냈습니다!')),
+                              );
+                            }
+                          },
+                        ),
                       ),
-                      onPressed: () async {
-                        await NotificationService.instance.sendTestNotification();
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('🔔 상단 바에 테스트 푸시 알림을 발송했습니다!')),
-                          );
-                        }
-                      },
-                    ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          icon: const Icon(Icons.timer_outlined, size: 15),
+                          label: const Text('10초 뒤 예약', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF4F46E5),
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                          ),
+                          onPressed: () async {
+                            final ok = await NotificationService.instance.scheduleTestNotificationIn10Seconds();
+                            final refreshed = await NotificationService.instance.getStatusInfo();
+                            setDState(() => statusInfo = refreshed);
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(ok
+                                      ? '⏱️ 10초 뒤 예약 알림을 등록했습니다! 앱을 닫고 10초만 기다려보세요.'
+                                      : '⚠️ 예약 등록 실패: 기기 설정에서 알림 권한을 확인해주세요.'),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ],
@@ -1402,10 +1713,11 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   prefs: prefs,
                 );
 
+                final refreshed = await NotificationService.instance.getStatusInfo();
                 if (ctx.mounted) Navigator.pop(ctx);
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('🔔 푸시 알림 설정이 저장되었습니다.')),
+                    SnackBar(content: Text('🔔 알림 설정 저장 완료! (현재 ${refreshed.pendingCount}건 예약됨)')),
                   );
                 }
               },
@@ -1786,6 +2098,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     required DateTime startDate,
     required int repeatDays,
     required Map<CubeItem, int> selectedCubes,
+    Map<String, int>? selectedWeights,
     required String reaction,
     String? allergyTestItem,
   }) {
@@ -1796,22 +2109,26 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       final todayMidnight = DateTime(now.year, now.month, now.day);
       List<String> ingSummaries = [];
       Map<String, int> cubeUsageMap = {};
+      Map<String, int> cubeWeightMap = {};
       int totalWeight = 0;
 
       selectedCubes.forEach((cube, count) {
         if (count > 0) {
-          final w = cube.unitWeight * count;
+          final chosenW = selectedWeights?[cube.id] ?? cube.unitWeight;
+          final w = chosenW * count;
           totalWeight += w;
           ingSummaries.add('${cube.displayName} ${w}g (${count}개)');
           cubeUsageMap[cube.id] = count;
+          cubeWeightMap[cube.id] = chosenW;
 
-          _recordTriedIngredient(cube.name, cube.category, cube.unitWeight, reaction: reaction);
+          _recordTriedIngredient(cube.name, cube.category, chosenW, reaction: reaction);
 
           final totalNeeded = count * repeatDays;
           final isFuture = DateTime(startDate.year, startDate.month, startDate.day).isAfter(todayMidnight);
-          if ((isFuture || repeatDays > 1) && cube.quantity < totalNeeded) {
-            final lack = totalNeeded - cube.quantity;
-            shortageWarnings.add('${cube.name} (${lack}개 부족)');
+          final ownedForWeight = cube.quantityForWeight(chosenW);
+          if ((isFuture || repeatDays > 1) && ownedForWeight < totalNeeded) {
+            final lack = totalNeeded - ownedForWeight;
+            shortageWarnings.add('${cube.name} ${chosenW}g (${lack}개 부족)');
           }
         }
       });
@@ -1828,7 +2145,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         if (!isFuture && repeatDays == 1) {
           selectedCubes.forEach((cube, count) {
             if (!cube.isPlannedOnly && count > 0) {
-              cube.quantity = (cube.quantity - count).clamp(0, 999);
+              final chosenW = selectedWeights?[cube.id] ?? cube.unitWeight;
+              cube.adjustQuantity(-count, targetWeight: chosenW);
             }
           });
         }
@@ -1845,6 +2163,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             time: curDate,
             ingredients: List.from(ingSummaries),
             cubeUsage: Map.from(cubeUsageMap),
+            cubeWeights: Map.from(cubeWeightMap),
             totalGrams: totalWeight,
             reaction: memo,
             isPlanned: isFuture || repeatDays > 1,
@@ -1875,8 +2194,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       log.cubeUsage.forEach((cubeId, count) {
         final idx = _cubes.indexWhere((c) => c.id == cubeId);
         if (idx != -1) {
-          _cubes[idx].quantity = (_cubes[idx].quantity - count).clamp(0, 999);
-          _recordTriedIngredient(_cubes[idx].name, _cubes[idx].category, _cubes[idx].unitWeight, reaction: log.reaction);
+          final targetW = log.cubeWeights[cubeId];
+          _cubes[idx].adjustQuantity(-count, targetWeight: targetW);
+          _recordTriedIngredient(
+            _cubes[idx].name,
+            _cubes[idx].category,
+            targetW ?? _cubes[idx].unitWeight,
+            reaction: log.reaction,
+          );
         }
       });
       log.isPlanned = false;
@@ -1900,6 +2225,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       if (idx != -1) {
         final meal = _mealLogs[idx];
         meal.cubeUsage[cube.id] = (meal.cubeUsage[cube.id] ?? 0) + 1;
+        meal.cubeWeights[cube.id] = addedWeight;
         meal.totalGrams += addedWeight;
         final currentCount = meal.cubeUsage[cube.id]!;
         final ingIdx = meal.ingredients.indexWhere((ing) => ing.startsWith(cube.name));
@@ -1909,7 +2235,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           meal.ingredients.add('${cube.displayName} ${addedWeight}g (1개)');
         }
         if (!meal.isPlanned) {
-          cube.quantity = (cube.quantity - 1).clamp(0, 999);
+          cube.adjustQuantity(-1, targetWeight: addedWeight);
         }
         _recordTriedIngredient(cube.name, cube.category, addedWeight, reaction: meal.reaction);
       } else {
@@ -1921,12 +2247,13 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           time: DateTime(date.year, date.month, date.day, 9, 30),
           ingredients: ['${cube.displayName} ${addedWeight}g (1개)'],
           cubeUsage: {cube.id: 1},
+          cubeWeights: {cube.id: addedWeight},
           totalGrams: addedWeight,
           reaction: isFuture ? '[예정] 식단 계획' : '반응 관찰 준비 완료',
           isPlanned: isFuture,
         );
         if (!isFuture) {
-          cube.quantity = (cube.quantity - 1).clamp(0, 999);
+          cube.adjustQuantity(-1, targetWeight: addedWeight);
         }
         _mealLogs.insert(0, newLog);
         _recordTriedIngredient(cube.name, cube.category, addedWeight);
@@ -1935,7 +2262,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     _saveData();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('${cube.name} 10g이 [${mealType.label}] 식단에 쏙 추가되었어요! ✨'),
+        content: Text('${cube.name} ${cube.unitWeight}g이 [${mealType.label}] 식단에 쏙 추가되었어요! ✨'),
         backgroundColor: appPrimaryColor,
       ),
     );
@@ -2093,13 +2420,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               weaningStartDate: _weaningStartDate,
               onSwitchTab: (idx) => setState(() => _currentTabIndex = idx),
               onAddQuickRescueMeal: _addQuickRescueMeal,
-              onEditMealFull: (l, t, tm, r, g, usages, ings, [allergyItem]) {
+              onEditMealFull: (l, t, tm, r, g, usages, ings, [allergyItem, weights]) {
                 setState(() {
                   l.mealType = t;
                   l.time = tm;
                   l.reaction = r;
                   l.totalGrams = g;
                   l.cubeUsage = usages;
+                  if (weights != null) {
+                    l.cubeWeights = weights;
+                  }
                   l.ingredients = ings;
                   if (allergyItem != null) {
                     l.allergyTestItem = allergyItem.trim().isEmpty ? null : allergyItem.trim();
@@ -2112,7 +2442,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   if (!l.isPlanned) {
                     l.cubeUsage.forEach((id, cnt) {
                       final i = _cubes.indexWhere((c) => c.id == id);
-                      if (i != -1) _cubes[i].quantity += cnt;
+                      if (i != -1) {
+                        _cubes[i].adjustQuantity(cnt, targetWeight: l.cubeWeights[id]);
+                      }
                     });
                   }
                   _mealLogs.removeWhere((item) => item.id == l.id);
@@ -2158,27 +2490,73 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               cubes: _cubes,
               mealLogs: _mealLogs,
               triedIngredients: _triedIngredients,
-              onUpdateQty: (c, d) {
-                setState(() => c.quantity = (c.quantity + d).clamp(0, 999));
+              onUpdateQty: (c, d, [targetWeight]) {
+                setState(() => c.adjustQuantity(d, targetWeight: targetWeight));
                 _saveData();
               },
               onAddCube: (c) {
                 setState(() {
-                  _cubes.insert(0, c);
+                  final baseName = getCanonicalBaseIngredient(c.name);
+                  final existingIdx = _cubes.indexWhere((item) =>
+                      getCanonicalBaseIngredient(item.name) == baseName &&
+                      item.subOption == c.subOption &&
+                      !item.isPlannedOnly);
+                  if (existingIdx != -1 && !c.isPlannedOnly) {
+                    _cubes[existingIdx].addOrMergeBatch(
+                      c.unitWeight,
+                      c.quantity,
+                      c.madeDate,
+                      c.expireDate,
+                    );
+                  } else {
+                    _cubes.insert(0, c);
+                  }
                   _recordTriedIngredient(c.name, c.category, c.unitWeight);
                 });
                 _saveData();
               },
-              onEditCube: (c, n, cat, w, q, md, sl, subOpt) {
+              onEditCube: (c, n, cat, w, q, md, sl, subOpt, [targetBatchWeight]) {
                 setState(() {
                   c.name = n;
                   c.category = cat;
-                  c.unitWeight = w;
-                  c.quantity = q;
-                  c.madeDate = md;
-                  c.expireDate = md.add(Duration(days: sl));
                   c.subOption = subOpt;
                   c.isPlannedOnly = false;
+                  final newExp = md.add(Duration(days: sl));
+                  if (targetBatchWeight != null && c.batches.isNotEmpty) {
+                    final bIdx = c.batches.indexWhere((b) => b.unitWeight == targetBatchWeight);
+                    if (bIdx != -1) {
+                      c.batches[bIdx].unitWeight = w;
+                      c.batches[bIdx].quantity = q;
+                      c.batches[bIdx].madeDate = md;
+                      c.batches[bIdx].expireDate = newExp;
+                    }
+                    // 같은 용량으로 합쳐진 경우 병합 처리
+                    final merged = <CubeBatch>[];
+                    for (var b in c.batches) {
+                      if (b.quantity <= 0) continue;
+                      final mIdx = merged.indexWhere((m) => m.unitWeight == b.unitWeight);
+                      if (mIdx != -1) {
+                        merged[mIdx].quantity += b.quantity;
+                        if (b.expireDate.isBefore(merged[mIdx].expireDate)) {
+                          merged[mIdx].expireDate = b.expireDate;
+                          merged[mIdx].madeDate = b.madeDate;
+                        }
+                      } else {
+                        merged.add(b);
+                      }
+                    }
+                    c.batches = merged;
+                    c.syncSummaryFromBatches();
+                  } else {
+                    c.unitWeight = w;
+                    c.quantity = q;
+                    c.madeDate = md;
+                    c.expireDate = newExp;
+                    c.batches = q > 0
+                        ? [CubeBatch(unitWeight: w, quantity: q, madeDate: md, expireDate: newExp)]
+                        : [];
+                    c.syncSummaryFromBatches();
+                  }
                   _recordTriedIngredient(n, cat, w);
                 });
                 _saveData();
@@ -2186,31 +2564,30 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               onDiscardCube: (c) => _handleDiscardOrDeleteCube(c, isDiscardOnly: true),
               onDeleteCube: (c) => _handleDiscardOrDeleteCube(c, isDiscardOnly: false),
               onExtendCube: _extendCubeExpiry,
-              onRestock: (c, w, q, md, sl, subOpt) {
+              onRestock: (c, w, q, md, sl, subOpt, [replaceExisting = false]) {
                 setState(() {
                   final baseName = getCanonicalBaseIngredient(c.name);
+                  final newExp = md.add(Duration(days: sl));
 
                   // 1) baseName과 subOption이 일치하는 실보유 큐브가 이미 있는지 확인
                   final existingIdx = _cubes.indexWhere((item) =>
                       getCanonicalBaseIngredient(item.name) == baseName && item.subOption == subOpt);
                   if (existingIdx != -1) {
-                    _cubes[existingIdx].unitWeight = w;
-                    _cubes[existingIdx].quantity += q;
-                    _cubes[existingIdx].madeDate = md;
-                    _cubes[existingIdx].expireDate = md.add(Duration(days: sl));
-                    _cubes[existingIdx].isPlannedOnly = false;
+                    _cubes[existingIdx].addOrMergeBatch(
+                      w,
+                      q,
+                      md,
+                      newExp,
+                      replaceExisting: replaceExisting,
+                    );
                   } else {
                     // baseName의 식단 예정(isPlannedOnly) 큐브가 있으면 실물 큐브로 전환
                     final plannedIdx = _cubes.indexWhere((item) =>
                         getCanonicalBaseIngredient(item.name) == baseName && item.isPlannedOnly);
                     if (plannedIdx != -1) {
                       _cubes[plannedIdx].name = baseName;
-                      _cubes[plannedIdx].unitWeight = w;
-                      _cubes[plannedIdx].quantity = q;
-                      _cubes[plannedIdx].madeDate = md;
-                      _cubes[plannedIdx].expireDate = md.add(Duration(days: sl));
                       _cubes[plannedIdx].subOption = subOpt;
-                      _cubes[plannedIdx].isPlannedOnly = false;
+                      _cubes[plannedIdx].addOrMergeBatch(w, q, md, newExp, replaceExisting: true);
                     } else {
                       _cubes.insert(
                         0,
@@ -2221,7 +2598,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                           unitWeight: w,
                           quantity: q,
                           madeDate: md,
-                          expireDate: md.add(Duration(days: sl)),
+                          expireDate: newExp,
                           subOption: subOpt,
                           isPlannedOnly: false,
                         ),
@@ -2334,6 +2711,7 @@ class MealLogTab extends StatefulWidget {
     required DateTime startDate,
     required int repeatDays,
     required Map<CubeItem, int> selectedCubes,
+    Map<String, int>? selectedWeights,
     required String reaction,
     String? allergyTestItem,
   }) onSaveMeal;
@@ -2360,7 +2738,61 @@ class _MealLogTabState extends State<MealLogTab> {
   TimeOfDay _selectedTime = TimeOfDay.now();
   MealType _selectedMealType = MealType.first;
   final Map<String, int> _selectedQuantities = {};
+  final Map<String, int> _selectedWeights = {};
+  final Set<FoodCategory> _expandedCategories = {};
+  String? _openWeightPickerCubeId;
   final TextEditingController _reactionController = TextEditingController();
+
+  String _getCategoryEmoji(FoodCategory cat) {
+    switch (cat) {
+      case FoodCategory.grain: return '🌾';
+      case FoodCategory.meat: return '🥩';
+      case FoodCategory.vegetable: return '🥦';
+      case FoodCategory.fruit: return '🍎';
+      case FoodCategory.etc: return '🥄';
+    }
+  }
+
+  void _showCustomWeightDialog(CubeItem cube, int currentW) {
+    final ctrl = TextEditingController(text: '$currentW');
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Text('${cube.name} 용량 직접 입력', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+        content: TextField(
+          controller: ctrl,
+          keyboardType: TextInputType.number,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '1개 용량 (g)',
+            hintText: '예: 15, 20, 35, 60',
+            suffixText: 'g',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
+            onPressed: () {
+              final v = int.tryParse(ctrl.text.trim());
+              if (v != null && v > 0) {
+                setState(() {
+                  _selectedWeights[cube.id] = v;
+                  if ((_selectedQuantities[cube.id] ?? 0) == 0) {
+                    _selectedQuantities[cube.id] = 1;
+                  }
+                  _openWeightPickerCubeId = null;
+                });
+              }
+              Navigator.pop(ctx);
+            },
+            child: const Text('적용'),
+          ),
+        ],
+      ),
+    );
+  }
 
   bool _isAllergyTest = false;
   String _selectedAllergen = '🌾 밀가루';
@@ -2608,7 +3040,8 @@ class _MealLogTabState extends State<MealLogTab> {
     for (var c in widget.cubes) {
       final cnt = _selectedQuantities[c.id] ?? 0;
       if (cnt > 0) {
-        final w = cnt * c.unitWeight;
+        final chosenW = _selectedWeights[c.id] ?? c.unitWeight;
+        final w = cnt * chosenW;
         switch (c.category) {
           case FoodCategory.grain: grainG += w; break;
           case FoodCategory.meat: proteinG += w; break;
@@ -2963,7 +3396,7 @@ class _MealLogTabState extends State<MealLogTab> {
           ),
           const SizedBox(height: 12),
 
-          // 4. 토핑 큐브 선택 리스트
+          // 4. 토핑 큐브 선택 리스트 (카테고리별 접기/펼치기 - 기본 닫힘)
           Container(
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
@@ -2981,116 +3414,424 @@ class _MealLogTabState extends State<MealLogTab> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text('토핑 큐브 선택 (${_selectedMealType.label} 기준)', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
-                    const Text('보관함 실시간 연동', style: TextStyle(fontSize: 10, color: Color(0xFF94A3B8))),
+                    const Text('카테고리 탭하여 열기 · 용량 터치 변경', style: TextStyle(fontSize: 9.5, color: Color(0xFF94A3B8))),
                   ],
                 ),
                 const SizedBox(height: 10),
-                ...sortedCubes.map((cube) {
-                  final count = _selectedQuantities[cube.id] ?? 0;
-                  final emoji = getFoodEmoji(cube.name);
-                  final isOwned = !cube.isPlannedOnly && cube.quantity > 0;
-                  final needDate = getEarliestNeedDate(cube);
+                ...[
+                  FoodCategory.grain,
+                  FoodCategory.meat,
+                  FoodCategory.vegetable,
+                  FoodCategory.fruit,
+                  FoodCategory.etc,
+                ].map((cat) {
+                  final catCubes = sortedCubes.where((c) => c.category == cat).toList();
+                  if (catCubes.isEmpty) return const SizedBox.shrink();
+                  final isOpen = _expandedCategories.contains(cat);
+                  final selectedInCat = catCubes.where((c) => (_selectedQuantities[c.id] ?? 0) > 0).toList();
+                  final selectedSummary = selectedInCat
+                      .map((c) => '${c.name} ${_selectedQuantities[c.id]}')
+                      .join(' · ');
 
                   return Container(
-                    padding: const EdgeInsets.symmetric(vertical: 7),
-                    decoration: const BoxDecoration(
-                      border: Border(bottom: BorderSide(color: Color(0xFFF1F5F9))),
+                    margin: const EdgeInsets.only(bottom: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: isOpen ? appPrimaryColor.withOpacity(0.55) : const Color(0xFFE2E8F0),
+                        width: isOpen ? 1.4 : 1.0,
+                      ),
                     ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    child: Column(
                       children: [
-                        Row(
-                          children: [
-                            Text(emoji, style: const TextStyle(fontSize: 18)),
-                            const SizedBox(width: 8),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                        InkWell(
+                          onTap: () {
+                            setState(() {
+                              if (isOpen) {
+                                _expandedCategories.remove(cat);
+                              } else {
+                                _expandedCategories.add(cat);
+                              }
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: isOpen ? appLightAccentColor.withOpacity(0.55) : const Color(0xFFF8FAFC),
+                              borderRadius: isOpen
+                                  ? const BorderRadius.vertical(top: Radius.circular(13))
+                                  : BorderRadius.circular(13),
+                            ),
+                            child: Row(
                               children: [
-                                Row(
-                                  children: [
-                                    Text(cube.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A))),
-                                    if (cube.subOption.isNotEmpty) ...[
-                                      const SizedBox(width: 4),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                                        decoration: BoxDecoration(color: appLightAccentColor, borderRadius: BorderRadius.circular(4)),
-                                        child: Text(cube.subOption, style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: appTextColor)),
-                                      ),
-                                    ],
-                                    const SizedBox(width: 4),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                      decoration: BoxDecoration(color: const Color(0xFFF1F5F9), borderRadius: BorderRadius.circular(4)),
-                                      child: Text('${cube.unitWeight}g', style: const TextStyle(fontSize: 9, color: Color(0xFF64748B))),
-                                    ),
-                                    if (!isOwned) ...[
-                                      const SizedBox(width: 4),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                        decoration: BoxDecoration(
-                                          color: const Color(0xFFFFF7ED),
-                                          borderRadius: BorderRadius.circular(4),
-                                          border: Border.all(color: const Color(0xFFFED7AA)),
-                                        ),
-                                        child: const Text('미보유', style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.bold, color: Color(0xFFC2410C))),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                                const SizedBox(height: 1),
+                                Text(_getCategoryEmoji(cat), style: const TextStyle(fontSize: 15)),
+                                const SizedBox(width: 6),
                                 Text(
-                                  isOwned
-                                      ? '보관함 잔여: ${cube.quantity}개 (${cube.quantity * cube.unitWeight}g)'
-                                      : (needDate != null
-                                          ? '미보유 · ${needDate.month}/${needDate.day} 식단 예정'
-                                          : '미보유 · 제작 필요'),
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: isOwned ? FontWeight.normal : FontWeight.w600,
-                                    color: isOwned ? const Color(0xFF94A3B8) : const Color(0xFFEA580C),
+                                  cat.label,
+                                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '${catCubes.length}종',
+                                  style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B), fontWeight: FontWeight.w600),
+                                ),
+                                const Spacer(),
+                                if (selectedInCat.isNotEmpty)
+                                  Flexible(
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                      margin: const EdgeInsets.only(right: 4),
+                                      decoration: BoxDecoration(
+                                        color: appLightAccentColor,
+                                        borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(color: appPrimaryColor.withOpacity(0.35)),
+                                      ),
+                                      child: Text(
+                                        '✓ $selectedSummary',
+                                        style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: appTextColor),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
                                   ),
+                                Icon(
+                                  isOpen ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                                  size: 18,
+                                  color: isOpen ? appPrimaryColor : const Color(0xFF94A3B8),
                                 ),
                               ],
                             ),
-                          ],
+                          ),
                         ),
-                        Row(
-                          children: [
-                            InkWell(
-                              onTap: count > 0 ? () => setState(() => _selectedQuantities[cube.id] = count - 1) : null,
-                              borderRadius: BorderRadius.circular(6),
-                              child: Container(
-                                width: 24,
-                                height: 24,
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFFF1F5F9),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                alignment: Alignment.center,
-                                child: Text('-', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: count > 0 ? const Color(0xFF334155) : const Color(0xFFCBD5E1))),
-                              ),
+                        if (isOpen)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(11, 4, 11, 8),
+                            child: Column(
+                              children: catCubes.map((cube) {
+                                final count = _selectedQuantities[cube.id] ?? 0;
+                                final chosenW = _selectedWeights[cube.id] ?? cube.unitWeight;
+                                final emoji = getFoodEmoji(cube.name);
+                                final isOwned = !cube.isPlannedOnly && cube.quantity > 0;
+                                final ownedForChosenW = cube.quantityForWeight(chosenW);
+                                final isPlannedUpgrade = chosenW != cube.unitWeight && ownedForChosenW == 0;
+                                final needDate = getEarliestNeedDate(cube);
+                                final isPickerOpen = _openWeightPickerCubeId == cube.id;
+                                final ownedBatches = cube.activeBatches;
+                                final quickWeights = cube.category == FoodCategory.grain
+                                    ? [30, 40, 50, 60, 70, 80]
+                                    : [10, 15, 20, 25, 30];
+
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 7),
+                                  decoration: const BoxDecoration(
+                                    border: Border(bottom: BorderSide(color: Color(0xFFF1F5F9))),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          Expanded(
+                                            child: Row(
+                                              children: [
+                                                Text(emoji, style: const TextStyle(fontSize: 18)),
+                                                const SizedBox(width: 8),
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    children: [
+                                                      Wrap(
+                                                        spacing: 4,
+                                                        runSpacing: 2,
+                                                        crossAxisAlignment: WrapCrossAlignment.center,
+                                                        children: [
+                                                          Text(cube.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A))),
+                                                          if (cube.subOption.isNotEmpty)
+                                                            Container(
+                                                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                                              decoration: BoxDecoration(color: appLightAccentColor, borderRadius: BorderRadius.circular(4)),
+                                                              child: Text(cube.subOption, style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: appTextColor)),
+                                                            ),
+                                                          InkWell(
+                                                            onTap: () {
+                                                              setState(() {
+                                                                _openWeightPickerCubeId = isPickerOpen ? null : cube.id;
+                                                              });
+                                                            },
+                                                            borderRadius: BorderRadius.circular(5),
+                                                            child: Container(
+                                                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                                              decoration: BoxDecoration(
+                                                                color: isPlannedUpgrade
+                                                                    ? const Color(0xFFEEF2FF)
+                                                                    : (cube.hasMultipleWeights ? const Color(0xFFFEF3C7) : const Color(0xFFF1F5F9)),
+                                                                borderRadius: BorderRadius.circular(5),
+                                                                border: Border.all(
+                                                                  color: isPlannedUpgrade
+                                                                      ? const Color(0xFFC7D2FE)
+                                                                      : (cube.hasMultipleWeights ? const Color(0xFFFDE68A) : const Color(0xFFCBD5E1)),
+                                                                ),
+                                                              ),
+                                                              child: Text(
+                                                                isPlannedUpgrade ? '${chosenW}g 예정 ▾' : '${chosenW}g ▾',
+                                                                style: TextStyle(
+                                                                  fontSize: 9.5,
+                                                                  fontWeight: FontWeight.w800,
+                                                                  color: isPlannedUpgrade
+                                                                      ? const Color(0xFF4338CA)
+                                                                      : (cube.hasMultipleWeights ? const Color(0xFF92400E) : const Color(0xFF475569)),
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          if (!isOwned)
+                                                            Container(
+                                                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                                                              decoration: BoxDecoration(
+                                                                color: const Color(0xFFFFF7ED),
+                                                                borderRadius: BorderRadius.circular(4),
+                                                                border: Border.all(color: const Color(0xFFFED7AA)),
+                                                              ),
+                                                              child: const Text('미보유', style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.bold, color: Color(0xFFC2410C))),
+                                                            ),
+                                                        ],
+                                                      ),
+                                                      const SizedBox(height: 1),
+                                                      Text(
+                                                        isPlannedUpgrade
+                                                            ? '보유: ${cube.quantity}개 · ${chosenW}g 제작 필요 자동 연동'
+                                                            : (isOwned
+                                                                ? '보관함 잔여: ${cube.quantity}개 (${cube.totalGrams}g)'
+                                                                : (needDate != null
+                                                                    ? '미보유 · ${needDate.month}/${needDate.day} 식단 예정'
+                                                                    : '미보유 · 제작 필요')),
+                                                        style: TextStyle(
+                                                          fontSize: 10,
+                                                          fontWeight: (isOwned && !isPlannedUpgrade) ? FontWeight.normal : FontWeight.w600,
+                                                          color: isPlannedUpgrade
+                                                              ? const Color(0xFF4F46E5)
+                                                              : (isOwned ? const Color(0xFF94A3B8) : const Color(0xFFEA580C)),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          Row(
+                                            children: [
+                                              InkWell(
+                                                onTap: count > 0
+                                                    ? () => setState(() {
+                                                          if (count == 1) {
+                                                            _selectedQuantities.remove(cube.id);
+                                                          } else {
+                                                            _selectedQuantities[cube.id] = count - 1;
+                                                          }
+                                                        })
+                                                    : null,
+                                                borderRadius: BorderRadius.circular(6),
+                                                child: Container(
+                                                  width: 24,
+                                                  height: 24,
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFFF1F5F9),
+                                                    borderRadius: BorderRadius.circular(6),
+                                                  ),
+                                                  alignment: Alignment.center,
+                                                  child: Text('-', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: count > 0 ? const Color(0xFF334155) : const Color(0xFFCBD5E1))),
+                                                ),
+                                              ),
+                                              Container(
+                                                width: 26,
+                                                alignment: Alignment.center,
+                                                child: Text('$count', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                                              ),
+                                              InkWell(
+                                                onTap: () => setState(() => _selectedQuantities[cube.id] = count + 1),
+                                                borderRadius: BorderRadius.circular(6),
+                                                child: Container(
+                                                  width: 24,
+                                                  height: 24,
+                                                  decoration: BoxDecoration(
+                                                    color: appLightAccentColor,
+                                                    borderRadius: BorderRadius.circular(6),
+                                                  ),
+                                                  alignment: Alignment.center,
+                                                  child: Text('+', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: appTextColor)),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ],
+                                      ),
+                                      // 다중 용량 보유 시 빠른 1탭 토글 칩 표시
+                                      if (cube.hasMultipleWeights && !isPickerOpen) ...[
+                                        const SizedBox(height: 5),
+                                        Padding(
+                                          padding: const EdgeInsets.only(left: 26),
+                                          child: Wrap(
+                                            spacing: 5,
+                                            runSpacing: 4,
+                                            children: [
+                                              ...ownedBatches.asMap().entries.map((e) {
+                                                final b = e.value;
+                                                final isSel = chosenW == b.unitWeight;
+                                                final isOld = e.key == 0;
+                                                return InkWell(
+                                                  onTap: () => setState(() => _selectedWeights[cube.id] = b.unitWeight),
+                                                  borderRadius: BorderRadius.circular(7),
+                                                  child: Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                                    decoration: BoxDecoration(
+                                                      color: isSel
+                                                          ? (isOld ? const Color(0xFFFEF3C7) : const Color(0xFFECFDF5))
+                                                          : const Color(0xFFF8FAFC),
+                                                      borderRadius: BorderRadius.circular(7),
+                                                      border: Border.all(
+                                                        color: isSel
+                                                            ? (isOld ? const Color(0xFFF59E0B) : appPrimaryColor)
+                                                            : const Color(0xFFE2E8F0),
+                                                      ),
+                                                    ),
+                                                    child: Text(
+                                                      '${isSel ? "✓ " : ""}${b.unitWeight}g (${b.quantity}개 · ${b.dDayText})',
+                                                      style: TextStyle(
+                                                        fontSize: 9.5,
+                                                        fontWeight: isSel ? FontWeight.w800 : FontWeight.w600,
+                                                        color: isSel
+                                                            ? (isOld ? const Color(0xFF92400E) : const Color(0xFF065F46))
+                                                            : const Color(0xFF64748B),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                );
+                                              }),
+                                              InkWell(
+                                                onTap: () => setState(() => _openWeightPickerCubeId = cube.id),
+                                                borderRadius: BorderRadius.circular(7),
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFFEEF2FF),
+                                                    borderRadius: BorderRadius.circular(7),
+                                                    border: Border.all(color: const Color(0xFFC7D2FE)),
+                                                  ),
+                                                  child: const Text('+ 다른 용량', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: Color(0xFF4338CA))),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                      // [용량 ▾] 터치 시 원터치 증량 예정 선택 박스
+                                      if (isPickerOpen) ...[
+                                        const SizedBox(height: 6),
+                                        Container(
+                                          width: double.infinity,
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFFFFBEB),
+                                            borderRadius: BorderRadius.circular(10),
+                                            border: Border.all(color: const Color(0xFFFDE68A)),
+                                          ),
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              const Text(
+                                                '⚖️ 이번 식단에 사용할 용량 선택 (미보유 용량 선택 시 제작 필요 자동 연동)',
+                                                style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: Color(0xFF92400E)),
+                                              ),
+                                              const SizedBox(height: 6),
+                                              Wrap(
+                                                spacing: 5,
+                                                runSpacing: 5,
+                                                children: [
+                                                  ...ownedBatches.map((b) {
+                                                    final isSel = chosenW == b.unitWeight;
+                                                    return InkWell(
+                                                      onTap: () => setState(() {
+                                                        _selectedWeights[cube.id] = b.unitWeight;
+                                                        _openWeightPickerCubeId = null;
+                                                      }),
+                                                      borderRadius: BorderRadius.circular(7),
+                                                      child: Container(
+                                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                        decoration: BoxDecoration(
+                                                          color: isSel ? const Color(0xFFF59E0B) : Colors.white,
+                                                          borderRadius: BorderRadius.circular(7),
+                                                          border: Border.all(color: const Color(0xFFF59E0B)),
+                                                        ),
+                                                        child: Text(
+                                                          '${b.unitWeight}g (${b.quantity}개 보유)',
+                                                          style: TextStyle(
+                                                            fontSize: 10,
+                                                            fontWeight: FontWeight.w800,
+                                                            color: isSel ? Colors.white : const Color(0xFF92400E),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  }),
+                                                  ...quickWeights
+                                                      .where((qw) => !ownedBatches.any((b) => b.unitWeight == qw))
+                                                      .map((qw) {
+                                                    final isSel = chosenW == qw;
+                                                    return InkWell(
+                                                      onTap: () => setState(() {
+                                                        _selectedWeights[cube.id] = qw;
+                                                        if ((_selectedQuantities[cube.id] ?? 0) == 0) {
+                                                          _selectedQuantities[cube.id] = 1;
+                                                        }
+                                                        _openWeightPickerCubeId = null;
+                                                      }),
+                                                      borderRadius: BorderRadius.circular(7),
+                                                      child: Container(
+                                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                        decoration: BoxDecoration(
+                                                          color: isSel ? const Color(0xFF4F46E5) : Colors.white,
+                                                          borderRadius: BorderRadius.circular(7),
+                                                          border: Border.all(color: isSel ? const Color(0xFF4F46E5) : const Color(0xFFCBD5E1)),
+                                                        ),
+                                                        child: Text(
+                                                          isSel ? '✓ ${qw}g 예정' : '${qw}g',
+                                                          style: TextStyle(
+                                                            fontSize: 10,
+                                                            fontWeight: FontWeight.w800,
+                                                            color: isSel ? Colors.white : const Color(0xFF334155),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  }),
+                                                  InkWell(
+                                                    onTap: () => _showCustomWeightDialog(cube, chosenW),
+                                                    borderRadius: BorderRadius.circular(7),
+                                                    child: Container(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                      decoration: BoxDecoration(
+                                                        color: const Color(0xFFEEF2FF),
+                                                        borderRadius: BorderRadius.circular(7),
+                                                        border: Border.all(color: const Color(0xFFC7D2FE)),
+                                                      ),
+                                                      child: const Text('+ 직접입력', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: Color(0xFF4338CA))),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                );
+                              }).toList(),
                             ),
-                            Container(
-                              width: 26,
-                              alignment: Alignment.center,
-                              child: Text('$count', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
-                            ),
-                            InkWell(
-                              onTap: () => setState(() => _selectedQuantities[cube.id] = count + 1),
-                              borderRadius: BorderRadius.circular(6),
-                              child: Container(
-                                width: 24,
-                                height: 24,
-                                decoration: BoxDecoration(
-                                  color: appLightAccentColor,
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                alignment: Alignment.center,
-                                child: Text('+', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: appTextColor)),
-                              ),
-                            ),
-                          ],
-                        ),
+                          ),
                       ],
                     ),
                   );
@@ -3497,11 +4238,14 @@ class _MealLogTabState extends State<MealLogTab> {
                   startDate: dt,
                   repeatDays: _repeatDays,
                   selectedCubes: selected,
+                  selectedWeights: Map<String, int>.from(_selectedWeights),
                   reaction: _reactionController.text.trim(),
                   allergyTestItem: allergyItemStr,
                 );
                 setState(() {
                   _selectedQuantities.clear();
+                  _selectedWeights.clear();
+                  _openWeightPickerCubeId = null;
                   _reactionController.clear();
                   _endDate = _startDate;
                   _isAllergyTest = false;
@@ -3533,7 +4277,7 @@ class MealCalendarTab extends StatefulWidget {
   final DateTime? weaningStartDate;
   final Function(int) onSwitchTab;
   final Function(DateTime, MealType, CubeItem) onAddQuickRescueMeal;
-  final Function(MealLog, MealType, DateTime, String, int, Map<String, int>, List<String>, [String?]) onEditMealFull;
+  final Function(MealLog, MealType, DateTime, String, int, Map<String, int>, List<String>, [String?, Map<String, int>?]) onEditMealFull;
   final Function(MealLog) onDeleteMeal;
   final Function(MealLog) onCompleteMeal;
   final Function(MealLog, String) onUpdateReaction;
@@ -3840,11 +4584,25 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
     final reactionController = TextEditingController(text: log.reaction);
     final allergyController = TextEditingController(text: getAllergyTestItemFromMeal(log) ?? '');
     final Map<String, int> editUsage = {};
+    final Map<String, int> editWeights = Map<String, int>.from(log.cubeWeights);
+    final Set<FoodCategory> expandedCats = {};
+    String? openWeightCubeId;
+
     log.cubeUsage.forEach((cubeId, count) {
       if (widget.cubes.any((c) => c.id == cubeId && c.name.trim().isNotEmpty) && count > 0) {
         editUsage[cubeId] = count;
       }
     });
+
+    String catEmoji(FoodCategory cat) {
+      switch (cat) {
+        case FoodCategory.grain: return '🌾';
+        case FoodCategory.meat: return '🥩';
+        case FoodCategory.vegetable: return '🥦';
+        case FoodCategory.fruit: return '🍎';
+        case FoodCategory.etc: return '🥄';
+      }
+    }
 
     showDialog(
       context: context,
@@ -3855,15 +4613,222 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
           editUsage.forEach((cubeId, count) {
             final c = widget.cubes.firstWhere((item) => item.id == cubeId, orElse: () => CubeItem(id: '', name: '', category: FoodCategory.etc, unitWeight: 10, quantity: 0, madeDate: DateTime.now(), expireDate: DateTime.now()));
             if (c.name.trim().isNotEmpty && count > 0) {
-              computedGrams += count * c.unitWeight;
+              final chosenW = editWeights[cubeId] ?? c.unitWeight;
+              computedGrams += count * chosenW;
               editNames.add(c.name);
             }
           });
           final editConflict = checkNutritionalConflict(editNames);
 
+          // 현재 식단에 담긴 큐브 목록 (상단 고정용)
+          final pinnedCubes = widget.cubes.where((c) => (editUsage[c.id] ?? 0) > 0).toList()
+            ..sort((a, b) => a.category.sortOrder.compareTo(b.category.sortOrder));
+
+          void openCustomWeightInput(CubeItem c, int curW) {
+            final wCtrl = TextEditingController(text: '$curW');
+            showDialog(
+              context: context,
+              builder: (wCtx) => AlertDialog(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                title: Text('${c.name} 용량 입력', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                content: TextField(
+                  controller: wCtrl,
+                  keyboardType: TextInputType.number,
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: '1개 용량 (g)', suffixText: 'g'),
+                ),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(wCtx), child: const Text('취소')),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
+                    onPressed: () {
+                      final v = int.tryParse(wCtrl.text.trim());
+                      if (v != null && v > 0) {
+                        setDState(() {
+                          editWeights[c.id] = v;
+                          if ((editUsage[c.id] ?? 0) == 0) editUsage[c.id] = 1;
+                          openWeightCubeId = null;
+                        });
+                      }
+                      Navigator.pop(wCtx);
+                    },
+                    child: const Text('적용'),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          Widget buildEditCubeRow(CubeItem c) {
+            final count = editUsage[c.id] ?? 0;
+            final chosenW = editWeights[c.id] ?? c.unitWeight;
+            final ownedForW = c.quantityForWeight(chosenW);
+            final isPlannedUpgrade = chosenW != c.unitWeight && ownedForW == 0;
+            final isPickerOpen = openWeightCubeId == c.id;
+            final ownedBatches = c.activeBatches;
+            final quickWeights = c.category == FoodCategory.grain
+                ? [30, 40, 50, 60, 70, 80]
+                : [10, 15, 20, 25, 30];
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
+                    children: [
+                      Text(getFoodEmoji(c.name), style: const TextStyle(fontSize: 15)),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 4,
+                          runSpacing: 2,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              c.displayName,
+                              style: TextStyle(fontSize: 12, fontWeight: count > 0 ? FontWeight.bold : FontWeight.normal),
+                            ),
+                            InkWell(
+                              onTap: () => setDState(() => openWeightCubeId = isPickerOpen ? null : c.id),
+                              borderRadius: BorderRadius.circular(5),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: isPlannedUpgrade ? const Color(0xFFEEF2FF) : const Color(0xFFF1F5F9),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: isPlannedUpgrade ? const Color(0xFFC7D2FE) : const Color(0xFFCBD5E1),
+                                  ),
+                                ),
+                                child: Text(
+                                  isPlannedUpgrade ? '${chosenW}g 예정 ▾' : '${chosenW}g ▾',
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: isPlannedUpgrade ? const Color(0xFF4338CA) : const Color(0xFF475569),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(Icons.remove_circle_outline, size: 18),
+                        onPressed: count > 0
+                            ? () => setDState(() {
+                                  if (count == 1) {
+                                    editUsage.remove(c.id);
+                                  } else {
+                                    editUsage[c.id] = count - 1;
+                                  }
+                                })
+                            : null,
+                      ),
+                      SizedBox(
+                        width: 18,
+                        child: Text('$count', textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+                      ),
+                      IconButton(
+                        constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(Icons.add_circle_outline, size: 18, color: appPrimaryColor),
+                        onPressed: () => setDState(() => editUsage[c.id] = count + 1),
+                      ),
+                    ],
+                  ),
+                ),
+                if (isPickerOpen)
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: const Color(0xFFFDE68A)),
+                    ),
+                    child: Wrap(
+                      spacing: 5,
+                      runSpacing: 5,
+                      children: [
+                        ...ownedBatches.map((b) {
+                          final isSel = chosenW == b.unitWeight;
+                          return InkWell(
+                            onTap: () => setDState(() {
+                              editWeights[c.id] = b.unitWeight;
+                              openWeightCubeId = null;
+                            }),
+                            borderRadius: BorderRadius.circular(6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: isSel ? const Color(0xFFF59E0B) : Colors.white,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: const Color(0xFFF59E0B)),
+                              ),
+                              child: Text(
+                                '${b.unitWeight}g (${b.quantity}개)',
+                                style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: isSel ? Colors.white : const Color(0xFF92400E)),
+                              ),
+                            ),
+                          );
+                        }),
+                        ...quickWeights.where((qw) => !ownedBatches.any((b) => b.unitWeight == qw)).map((qw) {
+                          final isSel = chosenW == qw;
+                          return InkWell(
+                            onTap: () => setDState(() {
+                              editWeights[c.id] = qw;
+                              if ((editUsage[c.id] ?? 0) == 0) editUsage[c.id] = 1;
+                              openWeightCubeId = null;
+                            }),
+                            borderRadius: BorderRadius.circular(6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: isSel ? const Color(0xFF4F46E5) : Colors.white,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: isSel ? const Color(0xFF4F46E5) : const Color(0xFFCBD5E1)),
+                              ),
+                              child: Text(
+                                '${qw}g',
+                                style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: isSel ? Colors.white : const Color(0xFF334155)),
+                              ),
+                            ),
+                          );
+                        }),
+                        InkWell(
+                          onTap: () => openCustomWeightInput(c, chosenW),
+                          borderRadius: BorderRadius.circular(6),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFEEF2FF),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: const Color(0xFFC7D2FE)),
+                            ),
+                            child: const Text('+ 직접입력', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: Color(0xFF4338CA))),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+          }
+
           return AlertDialog(
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            title: const Text('식단 수정', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            title: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('식단 수정', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                Text('총 $computedGrams g', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: appPrimaryColor)),
+              ],
+            ),
             content: SizedBox(
               width: double.maxFinite,
               child: SingleChildScrollView(
@@ -3871,6 +4836,59 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    // 1. 최상단: 급여 시간 빠른 수정 (스크롤 없이 바로 변경)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                      margin: const EdgeInsets.only(bottom: 10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.schedule_rounded, size: 17, color: Color(0xFF0F172A)),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '급여 시간  ${currentTime.hour.toString().padLeft(2, '0')}:${currentTime.minute.toString().padLeft(2, '0')}',
+                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: Color(0xFF0F172A)),
+                            ),
+                          ),
+                          InkWell(
+                            onTap: () => setDState(() => currentTime = TimeOfDay.now()),
+                            borderRadius: BorderRadius.circular(8),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: appLightAccentColor,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: appPrimaryColor.withOpacity(0.35)),
+                              ),
+                              child: Text('지금', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: appTextColor)),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          InkWell(
+                            onTap: () async {
+                              final picked = await showTimePicker(context: context, initialTime: currentTime);
+                              if (picked != null) setDState(() => currentTime = picked);
+                            },
+                            borderRadius: BorderRadius.circular(8),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: appPrimaryColor,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Text('시간 변경', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.white)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
                     if (editConflict != null) ...[
                       Container(
                         padding: const EdgeInsets.all(8),
@@ -3886,40 +4904,119 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                         ),
                       ),
                     ],
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text('토핑 큐브 조정', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
-                        Text('총 $computedGrams g', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: appPrimaryColor)),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    ...widget.cubes.map((c) {
-                      final count = editUsage[c.id] ?? 0;
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(
+
+                    // 2. 현재 담긴 재료 상단 고정 (카테고리 열지 않고 바로 수정)
+                    if (pinnedCubes.isNotEmpty) ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+                        margin: const EdgeInsets.only(bottom: 10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF0FDF4),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFFBBF7D0)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(getFoodEmoji(c.name)),
-                            const SizedBox(width: 6),
-                            Expanded(child: Text('${c.displayName} (${c.unitWeight}g)', style: TextStyle(fontSize: 12, fontWeight: count > 0 ? FontWeight.bold : FontWeight.normal))),
-                            IconButton(
-                              icon: const Icon(Icons.remove_circle_outline, size: 18),
-                              onPressed: count > 0
-                                  ? () => setDState(() {
-                                        if (count == 1) editUsage.remove(c.id); else editUsage[c.id] = count - 1;
-                                      })
-                                  : null,
+                            const Text(
+                              '✅ 현재 담긴 재료 (바로 수정)',
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Color(0xFF065F46)),
                             ),
-                            Text('$count', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                            IconButton(
-                              icon: const Icon(Icons.add_circle_outline, size: 18),
-                              onPressed: () => setDState(() => editUsage[c.id] = count + 1),
+                            const SizedBox(height: 4),
+                            ...pinnedCubes.map(buildEditCubeRow),
+                          ],
+                        ),
+                      ),
+                    ],
+
+                    // 3. 다른 재료 추가 (곡류-단백질-채소-과일-기타 접기/펼치기, 기본 닫힘)
+                    const Text(
+                      '토핑 큐브 추가 (카테고리별 · 탭하여 열기)',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF475569)),
+                    ),
+                    const SizedBox(height: 6),
+                    ...[
+                      FoodCategory.grain,
+                      FoodCategory.meat,
+                      FoodCategory.vegetable,
+                      FoodCategory.fruit,
+                      FoodCategory.etc,
+                    ].map((cat) {
+                      final catCubes = widget.cubes.where((c) => c.category == cat && c.name.trim().isNotEmpty).toList()
+                        ..sort((a, b) {
+                          final aOwned = !a.isPlannedOnly && a.quantity > 0;
+                          final bOwned = !b.isPlannedOnly && b.quantity > 0;
+                          if (aOwned && !bOwned) return -1;
+                          if (!aOwned && bOwned) return 1;
+                          return a.name.compareTo(b.name);
+                        });
+                      if (catCubes.isEmpty) return const SizedBox.shrink();
+                      final isOpen = expandedCats.contains(cat);
+                      final selCount = catCubes.where((c) => (editUsage[c.id] ?? 0) > 0).length;
+
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: isOpen ? appPrimaryColor.withOpacity(0.5) : const Color(0xFFE2E8F0)),
+                        ),
+                        child: Column(
+                          children: [
+                            InkWell(
+                              onTap: () => setDState(() {
+                                if (isOpen) {
+                                  expandedCats.remove(cat);
+                                } else {
+                                  expandedCats.add(cat);
+                                }
+                              }),
+                              borderRadius: BorderRadius.circular(12),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: isOpen ? appLightAccentColor.withOpacity(0.45) : const Color(0xFFF8FAFC),
+                                  borderRadius: isOpen
+                                      ? const BorderRadius.vertical(top: Radius.circular(11))
+                                      : BorderRadius.circular(11),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Text(catEmoji(cat), style: const TextStyle(fontSize: 13)),
+                                    const SizedBox(width: 5),
+                                    Text(cat.label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
+                                    const SizedBox(width: 4),
+                                    Text('${catCubes.length}종', style: const TextStyle(fontSize: 10, color: Color(0xFF64748B))),
+                                    const Spacer(),
+                                    if (selCount > 0)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                        margin: const EdgeInsets.only(right: 4),
+                                        decoration: BoxDecoration(color: appLightAccentColor, borderRadius: BorderRadius.circular(999)),
+                                        child: Text('$selCount개 담김', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: appTextColor)),
+                                      ),
+                                    Icon(
+                                      isOpen ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+                                      size: 17,
+                                      color: isOpen ? appPrimaryColor : const Color(0xFF94A3B8),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
+                            if (isOpen)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(8, 4, 4, 6),
+                                child: Column(
+                                  children: catCubes.map(buildEditCubeRow).toList(),
+                                ),
+                              ),
                           ],
                         ),
                       );
-                    }).toList(),
+                    }),
+
                     const Divider(height: 18),
                     const Text('끼니 차수', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 6),
@@ -3942,21 +5039,6 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                           ),
                         );
                       }).toList(),
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text('시간: ${currentTime.hour.toString().padLeft(2, '0')}:${currentTime.minute.toString().padLeft(2, '0')}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                        TextButton.icon(
-                          icon: const Icon(Icons.schedule, size: 14),
-                          label: const Text('시간 변경', style: TextStyle(fontSize: 12)),
-                          onPressed: () async {
-                            final picked = await showTimePicker(context: context, initialTime: currentTime);
-                            if (picked != null) setDState(() => currentTime = picked);
-                          },
-                        ),
-                      ],
                     ),
                     const SizedBox(height: 10),
                     TextField(
@@ -3981,11 +5063,14 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                 onPressed: () {
                   final newDt = DateTime(log.time.year, log.time.month, log.time.day, currentTime.hour, currentTime.minute);
                   List<String> newIngs = [];
+                  final Map<String, int> finalWeights = {};
                   editUsage.forEach((id, cnt) {
                     if (cnt > 0) {
                       final c = widget.cubes.firstWhere((item) => item.id == id, orElse: () => CubeItem(id: '', name: '', category: FoodCategory.etc, unitWeight: 10, quantity: 0, madeDate: DateTime.now(), expireDate: DateTime.now()));
                       if (c.name.trim().isNotEmpty) {
-                        newIngs.add('${c.displayName} ${c.unitWeight * cnt}g ($cnt개)');
+                        final chosenW = editWeights[id] ?? c.unitWeight;
+                        finalWeights[id] = chosenW;
+                        newIngs.add('${c.displayName} ${chosenW * cnt}g ($cnt개)');
                       }
                     }
                   });
@@ -3999,6 +5084,7 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                     editUsage,
                     newIngs,
                     allergyController.text.trim(),
+                    finalWeights,
                   );
                   Navigator.pop(ctx);
                 },
@@ -5177,13 +6263,13 @@ class CubeStorageHubTab extends StatefulWidget {
   final List<CubeItem> cubes;
   final List<MealLog> mealLogs;
   final List<TriedIngredient> triedIngredients;
-  final Function(CubeItem, int) onUpdateQty;
+  final Function(CubeItem, int, [int?]) onUpdateQty;
   final Function(CubeItem) onAddCube;
-  final Function(CubeItem, String, FoodCategory, int, int, DateTime, int, String) onEditCube;
+  final Function(CubeItem, String, FoodCategory, int, int, DateTime, int, String, [int?]) onEditCube;
   final Function(CubeItem) onDiscardCube;
   final Function(CubeItem) onDeleteCube;
   final Function(CubeItem, int) onExtendCube;
-  final Function(CubeItem, int, int, DateTime, int, String) onRestock;
+  final Function(CubeItem, int, int, DateTime, int, String, [bool]) onRestock;
   final Function(CubeItem, String, FoodCategory, int, String)? onEditPlannedTopping;
   final Function(CubeItem)? onDeletePlannedTopping;
 
@@ -5240,7 +6326,28 @@ class _CubeStorageHubTabState extends State<CubeStorageHubTab> {
           .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
           .fold(0, (sum, c) => sum + c.quantity);
 
-      if (totalOwnedQty <= 3) {
+      bool hasWeightShortage = false;
+      final Map<int, int> neededByW = {};
+      for (final l in upcomingLogs) {
+        for (final mc in matchingCubes) {
+          final cnt = l.cubeUsage[mc.id] ?? 0;
+          if (cnt > 0) {
+            final reqW = l.cubeWeights[mc.id] ?? mc.unitWeight;
+            neededByW[reqW] = (neededByW[reqW] ?? 0) + cnt;
+          }
+        }
+      }
+      for (final entry in neededByW.entries) {
+        final ownedForW = matchingCubes
+            .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+            .fold(0, (s, c) => s + c.quantityForWeight(entry.key));
+        if (ownedForW < entry.value) {
+          hasWeightShortage = true;
+          break;
+        }
+      }
+
+      if (totalOwnedQty <= 3 || hasWeightShortage) {
         count++;
       } else {
         // 잔여 4개 이상이어도 예정된 식단에서 모두 소진되는지 시뮬레이션
@@ -5374,9 +6481,9 @@ class CubeStockTab extends StatefulWidget {
   final List<MealLog> mealLogs;
   final int neededCount;
   final VoidCallback onGoToNeeded;
-  final Function(CubeItem, int) onUpdateQty;
+  final Function(CubeItem, int, [int?]) onUpdateQty;
   final Function(CubeItem) onAddCube;
-  final Function(CubeItem, String, FoodCategory, int, int, DateTime, int, String) onEditCube;
+  final Function(CubeItem, String, FoodCategory, int, int, DateTime, int, String, [int?]) onEditCube;
   final Function(CubeItem) onDiscardCube;
   final Function(CubeItem) onDeleteCube;
   final Function(CubeItem, int) onExtendCube;
@@ -5538,13 +6645,14 @@ class _CubeStockTabState extends State<CubeStockTab> {
     );
   }
 
-  void _showEditDialog(CubeItem c) {
+  void _showEditDialog(CubeItem c, {CubeBatch? targetBatch}) {
     final nCtrl = TextEditingController(text: c.name);
-    final weightCtrl = TextEditingController(text: '${c.unitWeight}');
-    final qtyCtrl = TextEditingController(text: '${c.quantity}');
+    final weightCtrl = TextEditingController(text: '${targetBatch?.unitWeight ?? c.unitWeight}');
+    final qtyCtrl = TextEditingController(text: '${targetBatch?.quantity ?? c.quantity}');
     FoodCategory cat = c.category;
-    DateTime mDate = c.madeDate;
-    int shelfDays = c.expireDate.difference(c.madeDate).inDays;
+    DateTime mDate = targetBatch?.madeDate ?? c.madeDate;
+    final expRef = targetBatch?.expireDate ?? c.expireDate;
+    int shelfDays = expRef.difference(mDate).inDays;
     if (shelfDays < 3) shelfDays = 3;
     if (shelfDays != 3 && shelfDays != 7 && shelfDays != 14) shelfDays = 14;
     String selectedSubOption = c.subOption;
@@ -5554,7 +6662,10 @@ class _CubeStockTabState extends State<CubeStockTab> {
       builder: (ctx) => StatefulBuilder(
         builder: (context, setDState) => AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text('${c.name} 큐브 수정', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          title: Text(
+            targetBatch != null ? '${c.name} (${targetBatch.unitWeight}g 묶음) 수정' : '${c.name} 큐브 수정',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -5655,7 +6766,17 @@ class _CubeStockTabState extends State<CubeStockTab> {
               style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
               onPressed: () {
                 if (nCtrl.text.trim().isEmpty) return;
-                widget.onEditCube(c, nCtrl.text.trim(), cat, int.tryParse(weightCtrl.text) ?? c.unitWeight, int.tryParse(qtyCtrl.text) ?? c.quantity, mDate, shelfDays, selectedSubOption);
+                widget.onEditCube(
+                  c,
+                  nCtrl.text.trim(),
+                  cat,
+                  int.tryParse(weightCtrl.text) ?? (targetBatch?.unitWeight ?? c.unitWeight),
+                  int.tryParse(qtyCtrl.text) ?? (targetBatch?.quantity ?? c.quantity),
+                  mDate,
+                  shelfDays,
+                  selectedSubOption,
+                  targetBatch?.unitWeight,
+                );
                 Navigator.pop(ctx);
               },
               child: const Text('수정 완료'),
@@ -5962,6 +7083,97 @@ class _CubeStockTabState extends State<CubeStockTab> {
                 ],
               ),
               const SizedBox(height: 12),
+              if (c.hasMultipleWeights) ...[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '⚖️ 용량별 보유 현황 (개별 조절 가능)',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                      ),
+                      const SizedBox(height: 6),
+                      ...c.activeBatches.asMap().entries.map((entry) {
+                        final bIdx = entry.key;
+                        final b = entry.value;
+                        final isOldest = bIdx == 0;
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 5),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: isOldest ? const Color(0xFFFFFBEB) : const Color(0xFFF0FDF4),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: isOldest ? const Color(0xFFFDE68A) : const Color(0xFFBBF7D0),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '${b.unitWeight}g × ${b.quantity}개 (${b.unitWeight * b.quantity}g)',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w800,
+                                        color: isOldest ? const Color(0xFF92400E) : const Color(0xFF065F46),
+                                      ),
+                                    ),
+                                    Text(
+                                      '제조 ${b.madeDate.month}.${b.madeDate.day} · ${b.dDayText}${isOldest ? " (선입선출 우선)" : ""}',
+                                      style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                padding: EdgeInsets.zero,
+                                icon: const Icon(Icons.remove_circle_outline, size: 18, color: Color(0xFF475569)),
+                                onPressed: () {
+                                  widget.onUpdateQty(c, -1, b.unitWeight);
+                                  Navigator.pop(ctx);
+                                },
+                              ),
+                              IconButton(
+                                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                padding: EdgeInsets.zero,
+                                icon: Icon(Icons.add_circle_outline, size: 18, color: appPrimaryColor),
+                                onPressed: () {
+                                  widget.onUpdateQty(c, 1, b.unitWeight);
+                                  Navigator.pop(ctx);
+                                },
+                              ),
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                onPressed: () {
+                                  Navigator.pop(ctx);
+                                  _showEditDialog(c, targetBatch: b);
+                                },
+                                child: const Text('수정', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ],
               if (c.quantity > 0 && !c.isPlannedOnly) ...[
                 if (isOver14Days)
                   ListTile(
@@ -6030,11 +7242,13 @@ class _CubeStockTabState extends State<CubeStockTab> {
     final isOver14Days = !isUnownedOrDiscarded && daysSinceMade >= 14;
     final isExpiring = !isUnownedOrDiscarded && c.daysRemaining >= 0 && c.daysRemaining <= 3;
     final isLowStock = !isUnownedOrDiscarded && c.quantity <= 3;
+    final hasMulti = !isUnownedOrDiscarded && c.hasMultipleWeights;
     final upcomingMeal = _getUpcomingMealIn3Days(c);
     final emoji = getFoodEmoji(c.name);
 
     final totalDots = (c.quantity > 6) ? c.quantity : 6;
     final filledDots = c.quantity.clamp(0, totalDots);
+    final oldestBatchQty = hasMulti ? c.activeBatches.first.quantity : 0;
 
     return InkWell(
       onTap: () => _showCubeOptionDialog(c),
@@ -6044,15 +7258,19 @@ class _CubeStockTabState extends State<CubeStockTab> {
         decoration: BoxDecoration(
           color: isOver14Days
               ? const Color(0xFFFFF1F2)
-              : (isExpiring ? const Color(0xFFFFF5F5) : (isLowStock ? const Color(0xFFFFFBEB) : Colors.white)),
+              : (isExpiring
+                  ? const Color(0xFFFFF5F5)
+                  : (hasMulti ? const Color(0xFFF0FDF4) : (isLowStock ? const Color(0xFFFFFBEB) : Colors.white))),
           borderRadius: BorderRadius.circular(18),
           border: Border.all(
             color: isOver14Days
                 ? const Color(0xFFFDA4AF)
                 : (isExpiring
                     ? const Color(0xFFFCA5A5)
-                    : (isLowStock ? const Color(0xFFFDE68A) : const Color(0xFFE2E8F0))),
-            width: (isOver14Days || isExpiring || isLowStock) ? 1.5 : 1.0,
+                    : (hasMulti
+                        ? appPrimaryColor.withOpacity(0.55)
+                        : (isLowStock ? const Color(0xFFFDE68A) : const Color(0xFFE2E8F0)))),
+            width: (isOver14Days || isExpiring || isLowStock || hasMulti) ? 1.5 : 1.0,
           ),
           boxShadow: const [
             BoxShadow(color: Color(0x06000000), blurRadius: 4, offset: Offset(0, 1)),
@@ -6115,6 +7333,18 @@ class _CubeStockTabState extends State<CubeStockTab> {
                           style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w800, color: Color(0xFFDC2626)),
                         ),
                       )
+                    else if (hasMulti)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFD1FAE5),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '${c.activeBatches.length}종 용량',
+                          style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w800, color: Color(0xFF047857)),
+                        ),
+                      )
                     else if (isLowStock)
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
@@ -6155,24 +7385,70 @@ class _CubeStockTabState extends State<CubeStockTab> {
                       ),
                   ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '${c.unitWeight}g · ${c.dDayText}',
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: isOver14Days
-                        ? const Color(0xFFE11D48)
-                        : (isExpiring ? const Color(0xFFDC2626).withOpacity(0.85) : const Color(0xFF94A3B8)),
-                    fontWeight: (isOver14Days || isExpiring) ? FontWeight.w700 : FontWeight.normal,
+                const SizedBox(height: 4),
+                if (hasMulti) ...[
+                  ...c.activeBatches.take(2).toList().asMap().entries.map((entry) {
+                    final isOldest = entry.key == 0;
+                    final b = entry.value;
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 3),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: isOldest ? const Color(0xFFFEF3C7) : const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isOldest ? const Color(0xFFFDE68A) : const Color(0xFFA7F3D0),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            '${b.unitWeight}g × ${b.quantity}개',
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w800,
+                              color: isOldest ? const Color(0xFF92400E) : const Color(0xFF065F46),
+                            ),
+                          ),
+                          Text(
+                            b.dDayText,
+                            style: TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
+                              color: b.daysRemaining <= 2
+                                  ? const Color(0xFFDC2626)
+                                  : (isOldest ? const Color(0xFFB45309) : const Color(0xFF047857)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  if (c.activeBatches.length > 2)
+                    Text(
+                      '+${c.activeBatches.length - 2}종 더 있음 (탭하여 관리)',
+                      style: const TextStyle(fontSize: 8.5, color: Color(0xFF64748B)),
+                    ),
+                ] else
+                  Text(
+                    '${c.unitWeight}g · ${c.dDayText}',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: isOver14Days
+                          ? const Color(0xFFE11D48)
+                          : (isExpiring ? const Color(0xFFDC2626).withOpacity(0.85) : const Color(0xFF94A3B8)),
+                      fontWeight: (isOver14Days || isExpiring) ? FontWeight.w700 : FontWeight.normal,
+                    ),
                   ),
-                ),
               ],
             ),
 
-            // 트레이 시각화 도트 (사각 큐브 트레이 형태)
+            // 트레이 시각화 도트 (다중 용량 시 기존 묶음=호박색, 신규 묶음=테마색으로 구분)
             Row(
               children: List.generate(totalDots > 8 ? 8 : totalDots, (idx) {
                 final isFilled = idx < filledDots;
+                final isOldDot = hasMulti && idx < oldestBatchQty;
                 return Container(
                   width: 10,
                   height: 10,
@@ -6181,7 +7457,9 @@ class _CubeStockTabState extends State<CubeStockTab> {
                     color: isFilled
                         ? (isOver14Days
                             ? const Color(0xFFE11D48)
-                            : (isExpiring ? const Color(0xFFEF4444) : appPrimaryColor))
+                            : (isExpiring
+                                ? const Color(0xFFEF4444)
+                                : (isOldDot ? const Color(0xFFF59E0B) : appPrimaryColor)))
                         : const Color(0xFFE2E8F0),
                     borderRadius: BorderRadius.circular(2.5),
                   ),
@@ -6193,14 +7471,17 @@ class _CubeStockTabState extends State<CubeStockTab> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  '${c.quantity}개 (${c.quantity * c.unitWeight}g)',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    color: isOver14Days
-                        ? const Color(0xFF9F1239)
-                        : (isExpiring ? const Color(0xFF991B1B) : const Color(0xFF0F172A)),
+                Expanded(
+                  child: Text(
+                    hasMulti ? '총 ${c.quantity}개 (${c.totalGrams}g)' : '${c.quantity}개 (${c.totalGrams}g)',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: isOver14Days
+                          ? const Color(0xFF9F1239)
+                          : (isExpiring ? const Color(0xFF991B1B) : const Color(0xFF0F172A)),
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
                 if (isOver14Days)
@@ -6424,7 +7705,7 @@ class _CubeStockTabState extends State<CubeStockTab> {
             padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 2,
-              childAspectRatio: 0.90,
+              childAspectRatio: 0.84,
               crossAxisSpacing: 10,
               mainAxisSpacing: 10,
             ),
@@ -6452,7 +7733,7 @@ class RestockPlanTab extends StatefulWidget {
   final List<CubeItem> cubes;
   final List<MealLog> mealLogs;
   final List<TriedIngredient> triedIngredients;
-  final Function(CubeItem, int, int, DateTime, int, String) onRestock;
+  final Function(CubeItem, int, int, DateTime, int, String, [bool]) onRestock;
   final Function(CubeItem, String, FoodCategory, int, String)? onEditPlannedTopping;
   final Function(CubeItem)? onDeletePlannedTopping;
 
@@ -6473,122 +7754,264 @@ class RestockPlanTab extends StatefulWidget {
 class _RestockPlanTabState extends State<RestockPlanTab> {
   RestockFilter _filter = RestockFilter.all;
 
-  void _showRestockDialog(CubeItem c) {
+  void _showRestockDialog(CubeItem c, {int? suggestedQty}) {
     final weightCtrl = TextEditingController(text: '${c.unitWeight}');
-    final qtyCtrl = TextEditingController(text: '6');
+    final qtyCtrl = TextEditingController(text: '${suggestedQty != null && suggestedQty > 6 ? suggestedQty : 6}');
     DateTime mDate = DateTime.now();
     int shelfDays = 14;
     String selectedSubOption = c.subOption;
+    bool replaceExisting = false;
+
+    final baseName = getCanonicalBaseIngredient(c.name);
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setDState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: Text('${c.name} 제작 완료 등록', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  c.isPlannedOnly
-                      ? '식단 계획을 위해 등록했던 재료입니다. 제작 정보를 입력하면 보관함의 실물 큐브로 등록됩니다.'
-                      : '새로 제작한 정보를 입력하면 보관함 재고와 소비기한이 갱신됩니다.',
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-                ),
-                const SizedBox(height: 12),
-                if (c.category == FoodCategory.meat) ...[
-                  Text('부위 옵션 (선택)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey.shade700)),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: kMeatCutOptions.map((opt) {
-                      final isSel = selectedSubOption == opt;
-                      return ChoiceChip(
-                        label: Text(opt, style: TextStyle(fontSize: 11, fontWeight: isSel ? FontWeight.bold : FontWeight.normal, color: isSel ? Colors.white : Colors.black87)),
-                        selected: isSel,
-                        selectedColor: appPrimaryColor,
-                        backgroundColor: const Color(0xFFF1F5F9),
-                        showCheckmark: false,
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
-                        onSelected: (val) => setDState(() => selectedSubOption = val ? opt : ''),
-                      );
-                    }).toList(),
+        builder: (context, setDState) {
+          final typedWeight = int.tryParse(weightCtrl.text.trim()) ?? c.unitWeight;
+          final existingOwned = widget.cubes.where((item) =>
+              getCanonicalBaseIngredient(item.name) == baseName &&
+              item.subOption == selectedSubOption &&
+              !item.isPlannedOnly &&
+              item.quantity > 0).toList();
+          final existingCube = existingOwned.isNotEmpty ? existingOwned.first : null;
+          final hasDifferentWeightStock = existingCube != null &&
+              existingCube.activeBatches.any((b) => b.unitWeight != typedWeight);
+
+          final existingSummary = existingCube == null
+              ? ''
+              : existingCube.activeBatches
+                  .map((b) => '${b.unitWeight}g×${b.quantity}개(${b.dDayText})')
+                  .join(', ');
+
+          return AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: Text('${c.name} 제작 완료 등록', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    c.isPlannedOnly
+                        ? '식단 계획을 위해 등록했던 재료입니다. 제작 정보를 입력하면 보관함의 실물 큐브로 등록됩니다.'
+                        : '새로 제작한 정보를 입력하면 보관함 재고와 소비기한이 갱신됩니다.',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
                   ),
-                  const SizedBox(height: 10),
-                ] else if (c.category == FoodCategory.grain) ...[
-                  Text('배죽 옵션 (선택)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey.shade700)),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: kGrainPorridgeOptions.map((opt) {
-                      final isSel = selectedSubOption == opt;
-                      return ChoiceChip(
-                        label: Text(opt, style: TextStyle(fontSize: 11, fontWeight: isSel ? FontWeight.bold : FontWeight.normal, color: isSel ? Colors.white : Colors.black87)),
-                        selected: isSel,
-                        selectedColor: appPrimaryColor,
-                        backgroundColor: const Color(0xFFF1F5F9),
-                        showCheckmark: false,
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
-                        onSelected: (val) => setDState(() => selectedSubOption = val ? opt : ''),
-                      );
-                    }).toList(),
+                  const SizedBox(height: 12),
+                  if (c.category == FoodCategory.meat) ...[
+                    Text('부위 옵션 (선택)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey.shade700)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: kMeatCutOptions.map((opt) {
+                        final isSel = selectedSubOption == opt;
+                        return ChoiceChip(
+                          label: Text(opt, style: TextStyle(fontSize: 11, fontWeight: isSel ? FontWeight.bold : FontWeight.normal, color: isSel ? Colors.white : Colors.black87)),
+                          selected: isSel,
+                          selectedColor: appPrimaryColor,
+                          backgroundColor: const Color(0xFFF1F5F9),
+                          showCheckmark: false,
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                          onSelected: (val) => setDState(() => selectedSubOption = val ? opt : ''),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 10),
+                  ] else if (c.category == FoodCategory.grain) ...[
+                    Text('배죽 옵션 (선택)', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey.shade700)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: kGrainPorridgeOptions.map((opt) {
+                        final isSel = selectedSubOption == opt;
+                        return ChoiceChip(
+                          label: Text(opt, style: TextStyle(fontSize: 11, fontWeight: isSel ? FontWeight.bold : FontWeight.normal, color: isSel ? Colors.white : Colors.black87)),
+                          selected: isSel,
+                          selectedColor: appPrimaryColor,
+                          backgroundColor: const Color(0xFFF1F5F9),
+                          showCheckmark: false,
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                          onSelected: (val) => setDState(() => selectedSubOption = val ? opt : ''),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: weightCtrl,
+                          keyboardType: TextInputType.number,
+                          onChanged: (_) => setDState(() {}),
+                          decoration: const InputDecoration(labelText: '1개 용량 (g)'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: qtyCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(labelText: '만든 개수'),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 10),
-                ],
-                Row(
-                  children: [
-                    Expanded(child: TextField(controller: weightCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '1개 용량 (g)'))),
-                    const SizedBox(width: 8),
-                    Expanded(child: TextField(controller: qtyCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '만든 개수'))),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int>(
-                  value: shelfDays,
-                  decoration: const InputDecoration(labelText: '보관 기한'),
-                  items: const [
-                    DropdownMenuItem(value: 3, child: Text('3일 (냉장)')),
-                    DropdownMenuItem(value: 7, child: Text('7일 (1주일 권장)')),
-                    DropdownMenuItem(value: 14, child: Text('14일 (2주)')),
-                  ],
-                  onChanged: (v) => setDState(() => shelfDays = v!),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text('제조일: ${mDate.month}.${mDate.day}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                    TextButton.icon(
-                      icon: const Icon(Icons.calendar_today, size: 14),
-                      label: const Text('날짜 변경'),
-                      onPressed: () async {
-                        final p = await showDatePicker(context: context, initialDate: mDate, firstDate: DateTime.now().subtract(const Duration(days: 30)), lastDate: DateTime.now());
-                        if (p != null) setDState(() => mDate = p);
-                      },
+                  if (hasDifferentWeightStock) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFFBEB),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: const Color(0xFFFDE68A), width: 1.5),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '💡 기존 $existingSummary 남아 있어요',
+                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: Color(0xFF92400E)),
+                          ),
+                          const SizedBox(height: 3),
+                          const Text(
+                            '용량이 달라졌네요! 같은 재료 카드 1개 안에 어떻게 보관할까요?',
+                            style: TextStyle(fontSize: 10.5, color: Color(0xFF78350F)),
+                          ),
+                          const SizedBox(height: 8),
+                          InkWell(
+                            onTap: () => setDState(() => replaceExisting = false),
+                            borderRadius: BorderRadius.circular(10),
+                            child: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: !replaceExisting ? const Color(0xFFECFDF5) : Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: !replaceExisting ? appPrimaryColor : const Color(0xFFE2E8F0),
+                                  width: !replaceExisting ? 1.5 : 1,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    !replaceExisting ? Icons.radio_button_checked : Icons.radio_button_off,
+                                    size: 17,
+                                    color: !replaceExisting ? appPrimaryColor : const Color(0xFF94A3B8),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '기존 유지 + ${typedWeight}g 함께 보관 (추천)',
+                                          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                        ),
+                                        const Text(
+                                          '카드 1개 안에 용량별로 구분 저장 · 먼저 만든 것부터 소진',
+                                          style: TextStyle(fontSize: 10, color: Color(0xFF475569)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          InkWell(
+                            onTap: () => setDState(() => replaceExisting = true),
+                            borderRadius: BorderRadius.circular(10),
+                            child: Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: replaceExisting ? const Color(0xFFFFF1F2) : Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: replaceExisting ? const Color(0xFFEF4444) : const Color(0xFFE2E8F0),
+                                  width: replaceExisting ? 1.5 : 1,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    replaceExisting ? Icons.radio_button_checked : Icons.radio_button_off,
+                                    size: 17,
+                                    color: replaceExisting ? const Color(0xFFEF4444) : const Color(0xFF94A3B8),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '기존 재고 비우고 ${typedWeight}g으로 교체',
+                                          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                        ),
+                                        const Text(
+                                          '기존 큐브는 소진/폐기 처리하고 새 용량만 보관',
+                                          style: TextStyle(fontSize: 10, color: Color(0xFF475569)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
-                ),
-              ],
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<int>(
+                    value: shelfDays,
+                    decoration: const InputDecoration(labelText: '보관 기한'),
+                    items: const [
+                      DropdownMenuItem(value: 3, child: Text('3일 (냉장)')),
+                      DropdownMenuItem(value: 7, child: Text('7일 (1주일 권장)')),
+                      DropdownMenuItem(value: 14, child: Text('14일 (2주)')),
+                    ],
+                    onChanged: (v) => setDState(() => shelfDays = v!),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('제조일: ${mDate.month}.${mDate.day}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                      TextButton.icon(
+                        icon: const Icon(Icons.calendar_today, size: 14),
+                        label: const Text('날짜 변경'),
+                        onPressed: () async {
+                          final p = await showDatePicker(context: context, initialDate: mDate, firstDate: DateTime.now().subtract(const Duration(days: 30)), lastDate: DateTime.now());
+                          if (p != null) setDState(() => mDate = p);
+                        },
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
-              onPressed: () {
-                final w = int.tryParse(weightCtrl.text) ?? c.unitWeight;
-                final q = int.tryParse(qtyCtrl.text) ?? 6;
-                widget.onRestock(c, w, q, mDate, shelfDays, selectedSubOption);
-                Navigator.pop(ctx);
-              },
-              child: const Text('보관함에 반영'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
+                onPressed: () {
+                  final w = int.tryParse(weightCtrl.text) ?? c.unitWeight;
+                  final q = int.tryParse(qtyCtrl.text) ?? 6;
+                  widget.onRestock(c, w, q, mDate, shelfDays, selectedSubOption, hasDifferentWeightStock ? replaceExisting : false);
+                  Navigator.pop(ctx);
+                },
+                child: const Text('보관함에 반영'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -6809,11 +8232,82 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
       final defaultWeight = matchingCubes.isNotEmpty ? matchingCubes.first.unitWeight : 10;
       final recentSubOption = matchingCubes.isNotEmpty ? matchingCubes.first.subOption : '';
 
+      // 다가오는 식단에서 요청된 용량(g)별 필요 수량 및 최초 날짜 집계 (예: 15g 증량 예정 감지)
+      final Map<int, int> plannedNeededByWeight = {};
+      final Map<int, DateTime> firstDateByWeight = {};
+      for (final l in matchedLogs) {
+        bool countedFromUsage = false;
+        for (final mc in matchingCubes) {
+          final cnt = l.cubeUsage[mc.id] ?? 0;
+          if (cnt > 0) {
+            final reqW = l.cubeWeights[mc.id] ?? mc.unitWeight;
+            plannedNeededByWeight[reqW] = (plannedNeededByWeight[reqW] ?? 0) + cnt;
+            firstDateByWeight.putIfAbsent(reqW, () => l.time);
+            countedFromUsage = true;
+          }
+        }
+        if (!countedFromUsage) {
+          for (final ing in l.ingredients) {
+            if (getCanonicalBaseIngredient(ing) == base) {
+              final mG = RegExp(r'(\d+)g').firstMatch(ing);
+              final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+              final cnt = mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
+              final totG = mG != null ? (int.tryParse(mG.group(1)!) ?? defaultWeight) : defaultWeight;
+              final reqW = cnt > 0 ? (totG ~/ cnt) : defaultWeight;
+              plannedNeededByWeight[reqW] = (plannedNeededByWeight[reqW] ?? 0) + cnt;
+              firstDateByWeight.putIfAbsent(reqW, () => l.time);
+            }
+          }
+        }
+      }
+
+      // 기존에 다른 용량은 보유하고 있어도, 식단에 '증량 예정 용량(미보유)'이 잡혀있으면 우선 제작 필요 항목으로 표시!
+      bool addedWeightSpecificUpgrade = false;
+      if (totalOwnedQty > 0 && plannedNeededByWeight.isNotEmpty) {
+        for (final entry in plannedNeededByWeight.entries) {
+          final reqW = entry.key;
+          final needQty = entry.value;
+          final ownedForW = matchingCubes
+              .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+              .fold(0, (s, c) => s + c.quantityForWeight(reqW));
+          if (ownedForW < needQty) {
+            final firstDt = firstDateByWeight[reqW]!;
+            final isUpgrade = ownedForW == 0 && matchingCubes.any((c) => c.quantity > 0 && c.unitWeight != reqW);
+            final lackQty = needQty - ownedForW;
+            final upgradeCube = CubeItem(
+              id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_$reqW',
+              name: base,
+              category: category,
+              unitWeight: reqW,
+              quantity: ownedForW,
+              madeDate: DateTime.now(),
+              expireDate: DateTime.now().add(const Duration(days: 14)),
+              subOption: recentSubOption,
+              isPlannedOnly: ownedForW == 0,
+            );
+            items.add(_PlanDisplayItem(
+              cube: upgradeCube,
+              urgency: isUpgrade ? '${reqW}g 증량 예정' : '${reqW}g 부족',
+              deadline: isUpgrade
+                  ? '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g × ${lackQty}개 제작 필요)'
+                  : '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g 잔여 ${ownedForW}개 · ${lackQty}개 부족)',
+              color: isUpgrade ? const Color(0xFF4F46E5) : const Color(0xFFE53935),
+              score: firstDt.difference(today).inDays,
+              isUnowned: ownedForW == 0,
+              isFirstTry: isFirst,
+              suggestedQty: lackQty,
+            ));
+            addedWeightSpecificUpgrade = true;
+          }
+        }
+      }
+
+      final primaryWeight = plannedNeededByWeight.isNotEmpty ? plannedNeededByWeight.keys.first : defaultWeight;
       final representativeCube = CubeItem(
         id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_${DateTime.now().millisecondsSinceEpoch}',
         name: base,
         category: category,
-        unitWeight: defaultWeight,
+        unitWeight: primaryWeight,
         quantity: totalOwnedQty,
         madeDate: DateTime.now(),
         expireDate: DateTime.now().add(const Duration(days: 14)),
@@ -6823,8 +8317,9 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
 
       if (totalOwnedQty == 0) {
         final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
+        final totalNeedQty = plannedNeededByWeight.values.fold(0, (s, v) => s + v);
         final dl = nextUse != null
-            ? '${nextUse.month}월 ${nextUse.day}일 식단 예정 (${defaultWeight}g 필요)'
+            ? '${nextUse.month}월 ${nextUse.day}일 식단 예정 (${primaryWeight}g${totalNeedQty > 0 ? " × $totalNeedQty개" : ""} 필요)'
             : '식단 예정 없음';
         items.add(_PlanDisplayItem(
           cube: representativeCube,
@@ -6834,9 +8329,12 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
           score: nextUse != null ? nextUse.difference(today).inDays : 900,
           isUnowned: true,
           isFirstTry: isFirst,
+          suggestedQty: totalNeedQty > 0 ? totalNeedQty : null,
         ));
         continue;
       }
+
+      if (addedWeightSpecificUpgrade) continue;
 
       if (totalOwnedQty <= 3) {
         int simulated = totalOwnedQty;
@@ -7023,11 +8521,30 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                                 ),
                                               ),
                                             ),
+                                            if (item.urgency != null && item.urgency!.contains('증량')) ...[
+                                              const SizedBox(width: 5),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                                decoration: BoxDecoration(
+                                                  color: const Color(0xFFEEF2FF),
+                                                  borderRadius: BorderRadius.circular(8),
+                                                  border: Border.all(color: const Color(0xFFC7D2FE)),
+                                                ),
+                                                child: Text(
+                                                  item.urgency!,
+                                                  style: const TextStyle(
+                                                    fontSize: 9,
+                                                    fontWeight: FontWeight.w800,
+                                                    color: Color(0xFF4338CA),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
                                           ],
                                         ),
                                         const SizedBox(height: 2),
                                         Text(
-                                          '${item.deadline} 식단 (${c.unitWeight}g 필요)',
+                                          item.deadline,
                                           style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: item.isUnowned ? appTextColor : const Color(0xFF64748B)),
                                           overflow: TextOverflow.ellipsis,
                                         ),
@@ -7042,7 +8559,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 InkWell(
-                                  onTap: () => _showRestockDialog(c),
+                                  onTap: () => _showRestockDialog(c, suggestedQty: item.suggestedQty),
                                   borderRadius: BorderRadius.circular(12),
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -7121,6 +8638,7 @@ class _PlanDisplayItem {
   final int score;
   final bool isUnowned;
   final bool isFirstTry;
+  final int? suggestedQty;
 
   _PlanDisplayItem({
     required this.cube,
@@ -7130,5 +8648,6 @@ class _PlanDisplayItem {
     required this.score,
     required this.isUnowned,
     required this.isFirstTry,
+    this.suggestedQty,
   });
 }
