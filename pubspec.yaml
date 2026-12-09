@@ -1,7 +1,7 @@
 name: baby_food
 description: A new Flutter project.
 publish_to: 'none'
-version: 1.8.1+12
+version: 1.8.2+13
 
 environment:
   sdk: '>=3.0.0 <4.0.0'

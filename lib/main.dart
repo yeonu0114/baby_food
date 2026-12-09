@@ -7721,9 +7721,29 @@ class RestockPlanTab extends StatefulWidget {
 
     for (var base in allBases) {
       final matchingCubes = cubes.where((c) => getCanonicalBaseIngredient(c.name) == base).toList();
-      final totalOwnedQty = matchingCubes
-          .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+      final activeOwnedCubes = matchingCubes.where((c) => !c.isPlannedOnly && c.quantity > 0).toList();
+      final totalOwnedQty = activeOwnedCubes
+          .where((c) => c.daysRemaining >= 0)
           .fold(0, (sum, c) => sum + c.quantity);
+
+      // 보관기간 임박/만료 체크 (실보유 큐브 중 가장 빠른 소비기한 기준)
+      int? minDaysRemaining;
+      for (final c in activeOwnedCubes) {
+        if (c.batches.isNotEmpty) {
+          for (final b in c.activeBatches) {
+            final d = b.daysRemaining;
+            if (minDaysRemaining == null || d < minDaysRemaining) {
+              minDaysRemaining = d;
+            }
+          }
+        } else {
+          final d = c.daysRemaining;
+          if (minDaysRemaining == null || d < minDaysRemaining) {
+            minDaysRemaining = d;
+          }
+        }
+      }
+      final bool isExpiryUrgent = minDaysRemaining != null && minDaysRemaining <= 2;
 
       final List<MealLog> matchedLogs = [];
       for (var l in upcomingLogs) {
@@ -7787,6 +7807,8 @@ class RestockPlanTab extends StatefulWidget {
         final firstDt = explicitUpgradeFirstDate[reqW]!;
         final d = dayDiff(firstDt);
         final dLabel = d <= 0 ? '오늘' : (d == 1 ? '내일' : 'D-$d');
+        final int tier = d <= 1 ? 0 : (d == 2 ? 1 : 3);
+        final bool highlight = d <= 2;
         final upgradeCube = CubeItem(
           id: matchingCubes.isNotEmpty ? matchingCubes.first.id : 'virtual_${base}_$reqW',
           name: base,
@@ -7802,11 +7824,12 @@ class RestockPlanTab extends StatefulWidget {
           cube: upgradeCube,
           urgency: '📈 ${reqW}g 증량 · $dLabel',
           deadline: '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g × ${needQty}개 제작 필요)',
-          color: const Color(0xFF4F46E5),
-          priorityTier: 0,
+          color: d <= 1 ? const Color(0xFFE53935) : const Color(0xFF4F46E5),
+          priorityTier: tier,
           score: d,
           ownedQty: 0,
           isUnowned: true,
+          isUrgentHighlight: highlight,
           isFirstTry: isFirst,
           suggestedQty: needQty,
         ));
@@ -7837,35 +7860,59 @@ class RestockPlanTab extends StatefulWidget {
         isPlannedOnly: totalOwnedQty == 0,
       );
 
-      // 2) 미보유(0개)
+      // 2) 미보유(0개) — 유효 재고 0개 (보관함 만료 잔여가 있는 경우 포함)
       if (totalOwnedQty == 0) {
         final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
         final totalNeedQty = matchedLogs.fold(0, (s, l) => s + usageInLog(l));
+        final bool hasExpiredInFreezer = minDaysRemaining != null && minDaysRemaining < 0;
+
         if (nextUse != null) {
           final d = dayDiff(nextUse);
-          final urgLabel = d <= 0 ? '🔥 오늘 필요' : (d == 1 ? '🔥 내일 필요' : '📅 D-$d 필요');
+          final urgLabel = hasExpiredInFreezer
+              ? '⏳ 기한 만료 · ${d <= 0 ? "오늘" : (d == 1 ? "내일" : "D-$d")} 필요'
+              : (d <= 0 ? '🔥 오늘 필요' : (d == 1 ? '🔥 내일 필요' : '📅 D-$d 필요'));
+          final int tier = (d <= 1 || hasExpiredInFreezer) ? 0 : (d == 2 ? 1 : 3);
+          final bool highlight = d <= 2 || hasExpiredInFreezer;
           items.add(_PlanDisplayItem(
             cube: representativeCube,
             urgency: urgLabel,
             deadline: '${nextUse.month}월 ${nextUse.day}일 식단 예정 (${primaryWeight}g × ${totalNeedQty}개 필요)',
-            color: d <= 1 ? const Color(0xFFE53935) : const Color(0xFFEA580C),
-            priorityTier: 0,
-            score: d,
+            color: (d <= 1 || hasExpiredInFreezer)
+                ? const Color(0xFFE53935)
+                : (d == 2 ? const Color(0xFFEA580C) : const Color(0xFF64748B)),
+            priorityTier: tier,
+            score: hasExpiredInFreezer ? (d < 0 ? d : 0) : d,
             ownedQty: 0,
             isUnowned: true,
+            isUrgentHighlight: highlight,
             isFirstTry: isFirst,
             suggestedQty: totalNeedQty > 0 ? totalNeedQty : null,
           ));
+        } else if (hasExpiredInFreezer) {
+          items.add(_PlanDisplayItem(
+            cube: representativeCube,
+            urgency: '⏳ 기한 만료',
+            deadline: '보관기한 만료(D+${-minDaysRemaining}) · 새로 제작 필요',
+            color: const Color(0xFFE53935),
+            priorityTier: 0,
+            score: 0,
+            ownedQty: 0,
+            isUnowned: true,
+            isUrgentHighlight: true,
+            isFirstTry: isFirst,
+          ));
         } else {
+          // 계획 없으면서 큐브가 없는 항목 → 최하단 + 테두리 없음!
           items.add(_PlanDisplayItem(
             cube: representativeCube,
             urgency: '예정 없음',
             deadline: '재고 0개 · 예정된 식단 없음',
             color: const Color(0xFF94A3B8),
-            priorityTier: 3,
+            priorityTier: 4,
             score: 9999,
             ownedQty: 0,
             isUnowned: true,
+            isUrgentHighlight: false,
             isFirstTry: isFirst,
           ));
         }
@@ -7888,25 +7935,62 @@ class RestockPlanTab extends StatefulWidget {
       }
       final lackQty = simulated < 0 ? -simulated : 0;
 
+      // 3-A) 보관기간 임박(D-Day ~ D-2)인 경우: 최우선(Tier 0)으로 상단 배치!
+      if (isExpiryUrgent) {
+        final expD = minDaysRemaining;
+        final expTag = expD < 0 ? '만료(D+${-expD})' : (expD == 0 ? 'D-Day' : 'D-$expD');
+        final expLabel = expD < 0 ? '⏳ 기한 만료' : (expD == 0 ? '⏳ 오늘 만료' : '⏳ 기한 D-$expD 임박');
+        final shortD = shortageDate != null ? dayDiff(shortageDate) : null;
+        final combinedUrg = (shortD != null && shortD <= 1)
+            ? '🔥 ${shortD <= 0 ? "오늘" : "내일"} 부족 · $expTag'
+            : expLabel;
+        final bestScore = (shortD != null && shortD < expD) ? shortD : expD;
+        final dl = shortageDate != null
+            ? '보관기한 임박($expTag) · ${shortageDate.month}/${shortageDate.day} 부족 예정 (잔여 ${totalOwnedQty}개)'
+            : '보관기한 임박($expTag) · 잔여 ${totalOwnedQty}개 (신선 재제작 권장)';
+        items.add(_PlanDisplayItem(
+          cube: representativeCube,
+          urgency: combinedUrg,
+          deadline: dl,
+          color: const Color(0xFFE53935),
+          priorityTier: 0,
+          score: bestScore,
+          ownedQty: totalOwnedQty,
+          isUnowned: false,
+          isUrgentHighlight: true,
+          isFirstTry: isFirst,
+          suggestedQty: lackQty > 0 ? lackQty : null,
+        ));
+        continue;
+      }
+
+      // 3-B) 예정 식단에서 실제로 부족(< 0) 발생
       if (shortageDate != null) {
         final d = dayDiff(shortageDate);
         final urgLabel = d <= 0 ? '🔥 오늘 부족' : (d == 1 ? '🔥 내일 부족' : '⚡ D-$d 부족');
+        final bool isLowStock = totalOwnedQty <= 3;
+        // 오늘~내일 부족: Tier 0 / 모레(D-2) 부족: Tier 1 / 잔여 3개 이하: Tier 2 / D-3+ 여유 부족: Tier 3(테두리 X)
+        final int tier = d <= 1 ? 0 : (d == 2 ? 1 : (isLowStock ? 2 : 3));
+        final bool highlight = d <= 2 || isLowStock;
         items.add(_PlanDisplayItem(
           cube: representativeCube,
           urgency: urgLabel,
           deadline: '${shortageDate.month}월 ${shortageDate.day}일 부족 예정 (잔여 ${totalOwnedQty}개 · ${lackQty}개 부족)',
-          color: d <= 2 ? const Color(0xFFE53935) : const Color(0xFFD97706),
-          priorityTier: d <= 2 ? 0 : 1,
+          color: d <= 1
+              ? const Color(0xFFE53935)
+              : (d == 2 ? const Color(0xFFEA580C) : (isLowStock ? const Color(0xFFD97706) : const Color(0xFF64748B))),
+          priorityTier: tier,
           score: d,
           ownedQty: totalOwnedQty,
           isUnowned: false,
+          isUrgentHighlight: highlight,
           isFirstTry: isFirst,
           suggestedQty: lackQty,
         ));
         continue;
       }
 
-      // 4) 당장 식단상 부족하진 않지만 잔여 3개 이하로 여유가 적은 경우
+      // 4) 당장 식단상 부족하진 않지만 잔여 3개 이하 → 긴급(테두리 O, Tier 2)
       if (totalOwnedQty <= 3) {
         final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
         final d = nextUse != null ? dayDiff(nextUse) : 500;
@@ -7921,16 +8005,19 @@ class RestockPlanTab extends StatefulWidget {
           score: d,
           ownedQty: totalOwnedQty,
           isUnowned: false,
+          isUrgentHighlight: true,
           isFirstTry: isFirst,
         ));
       }
-      // 잔여 4개 이상이고 예정 식단으로도 부족하지 않은 여유 큐브는 제작 필요 목록에 표시하지 않음!
+      // 잔여 4개 이상이고 기한 임박/식단 부족 없는 여유 큐브는 제작 필요 목록에 표시하지 않음!
     }
 
-    // 제작이 급한 순서대로 정렬:
-    // 1순위: 긴급 등급 (0: 당장 필요/증량/2일내 부족 -> 1: 3일+ 부족 예정 -> 2: 잔여 3개 이하 -> 3: 예정 없는 0개)
-    // 2순위: 실제 필요/부족 날짜가 가장 빠른 순 (D-0 -> D-1 -> D-2 ...)
-    // 3순위: 잔여 수량이 적은 순 (0개 -> 1개 -> 2개 -> 3개)
+    // 시급한 순서대로 정렬:
+    // Tier 0: 오늘~내일 필요/부족/증량 또는 보관기한 임박(D-2 이내/만료) [테두리 O]
+    // Tier 1: 모레(D-2) 필요/부족/증량 [테두리 O]
+    // Tier 2: 잔여 3개 이하 [테두리 O]
+    // Tier 3: D-3 이상 아직 여유 있는 필요/부족/증량 [테두리 X]
+    // Tier 4: 계획 없으면서 큐브가 없는 항목 [테두리 X]
     items.sort((a, b) {
       final tierCmp = a.priorityTier.compareTo(b.priorityTier);
       if (tierCmp != 0) return tierCmp;
@@ -8418,7 +8505,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                   children: [
                     Text('총 ${filteredItems.length}가지 큐브 제작 필요', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF0F172A))),
                     const SizedBox(height: 1),
-                    const Text('제작이 급한 순서대로 자동 정렬 (필요·부족일 기준)', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
+                    const Text('내일 필요·기한 임박 → D-2 임박 → 잔여 3개 이하 순', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
                   ],
                 ),
                 if (filteredItems.isNotEmpty)
@@ -8454,14 +8541,19 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                         margin: const EdgeInsets.only(bottom: 8),
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: Colors.white,
+                          color: item.isUrgentHighlight && item.priorityTier == 0
+                              ? item.color.withOpacity(0.04)
+                              : Colors.white,
                           borderRadius: BorderRadius.circular(18),
-                          border: Border.all(
-                            color: item.isUnowned ? appPrimaryColor.withOpacity(0.5) : const Color(0xFFE2E8F0),
-                            width: item.isUnowned ? 1.5 : 1.0,
-                          ),
+                          // 긴급(필요 임박 오늘~D-2, 기한 임박, 잔여 3개 이하)만 테두리 강조 / 여유·계획없음은 테두리 없음!
+                          border: item.isUrgentHighlight
+                              ? Border.all(
+                                  color: item.color.withOpacity(item.priorityTier <= 1 ? 0.65 : 0.50),
+                                  width: item.priorityTier == 0 ? 1.6 : 1.3,
+                                )
+                              : null,
                           boxShadow: const [
-                            BoxShadow(color: Color(0x06000000), blurRadius: 4, offset: Offset(0, 1)),
+                            BoxShadow(color: Color(0x0A000000), blurRadius: 5, offset: Offset(0, 1)),
                           ],
                         ),
                         child: Row(
@@ -8476,16 +8568,15 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
-                                        Row(
+                                        Wrap(
+                                          spacing: 5,
+                                          runSpacing: 3,
+                                          crossAxisAlignment: WrapCrossAlignment.center,
                                           children: [
-                                            Flexible(
-                                              child: Text(
-                                                c.displayName,
-                                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: Color(0xFF0F172A)),
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
+                                            Text(
+                                              c.displayName,
+                                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: Color(0xFF0F172A)),
                                             ),
-                                            const SizedBox(width: 6),
                                             Container(
                                               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                                               decoration: BoxDecoration(
@@ -8501,8 +8592,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                                 ),
                                               ),
                                             ),
-                                            if (item.urgency != null && item.urgency!.isNotEmpty) ...[
-                                              const SizedBox(width: 5),
+                                            if (item.urgency != null && item.urgency!.isNotEmpty)
                                               Container(
                                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                                                 decoration: BoxDecoration(
@@ -8519,13 +8609,18 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                                   ),
                                                 ),
                                               ),
-                                            ],
                                           ],
                                         ),
                                         const SizedBox(height: 2),
                                         Text(
                                           item.deadline,
-                                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: item.isUnowned ? appTextColor : const Color(0xFF64748B)),
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: item.isUrgentHighlight ? FontWeight.bold : FontWeight.w500,
+                                            color: item.isUrgentHighlight
+                                                ? (item.priorityTier == 0 ? item.color : const Color(0xFF334155))
+                                                : const Color(0xFF64748B),
+                                          ),
                                           overflow: TextOverflow.ellipsis,
                                         ),
                                       ],
@@ -8544,10 +8639,10 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                     decoration: BoxDecoration(
-                                      color: item.isUnowned ? appPrimaryColor : const Color(0xFFF1F5F9),
+                                      color: item.isUrgentHighlight ? appPrimaryColor : const Color(0xFFF1F5F9),
                                       borderRadius: BorderRadius.circular(12),
-                                      border: item.isUnowned ? null : Border.all(color: const Color(0xFFE2E8F0)),
-                                      boxShadow: item.isUnowned
+                                      border: item.isUrgentHighlight ? null : Border.all(color: const Color(0xFFE2E8F0)),
+                                      boxShadow: item.isUrgentHighlight
                                           ? [BoxShadow(color: appPrimaryColor.withOpacity(0.3), blurRadius: 4, offset: const Offset(0, 1))]
                                           : null,
                                     ),
@@ -8556,7 +8651,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                                       style: TextStyle(
                                         fontSize: 11,
                                         fontWeight: FontWeight.bold,
-                                        color: item.isUnowned ? Colors.white : const Color(0xFF334155),
+                                        color: item.isUrgentHighlight ? Colors.white : const Color(0xFF334155),
                                       ),
                                     ),
                                   ),
@@ -8619,6 +8714,7 @@ class _PlanDisplayItem {
   final int score;
   final int ownedQty;
   final bool isUnowned;
+  final bool isUrgentHighlight;
   final bool isFirstTry;
   final int? suggestedQty;
 
@@ -8631,6 +8727,7 @@ class _PlanDisplayItem {
     required this.score,
     required this.ownedQty,
     required this.isUnowned,
+    required this.isUrgentHighlight,
     required this.isFirstTry,
     this.suggestedQty,
   });
