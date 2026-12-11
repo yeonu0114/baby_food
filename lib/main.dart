@@ -2190,6 +2190,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   }
 
   void _completePlannedMeal(MealLog log) {
+    final prevReaction = log.reaction;
     setState(() {
       log.cubeUsage.forEach((cubeId, count) {
         final idx = _cubes.indexWhere((c) => c.id == cubeId);
@@ -2208,8 +2209,335 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       if (log.reaction.startsWith('[예정]') || log.reaction.contains('계획')) log.reaction = '완식 (식사 완료)';
     });
     _saveData();
+    ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('[${log.mealType.label}] 식사 완료! 큐브가 차감되었습니다.'), backgroundColor: appPrimaryColor),
+      SnackBar(
+        content: Text('[${log.mealType.label}] 식사 완료! 큐브가 차감되었습니다.'),
+        backgroundColor: appPrimaryColor,
+        duration: const Duration(seconds: 5),
+        action: SnackBarAction(
+          label: '실행 취소',
+          textColor: Colors.white,
+          onPressed: () => _revertCompletedMeal(log, previousReaction: prevReaction),
+        ),
+      ),
+    );
+  }
+
+  void _revertCompletedMeal(MealLog log, {String? previousReaction}) {
+    if (log.isPlanned) return;
+    setState(() {
+      log.cubeUsage.forEach((cubeId, count) {
+        if (count <= 0) return;
+        final idx = _cubes.indexWhere((c) => c.id == cubeId);
+        if (idx != -1) {
+          final targetW = log.cubeWeights[cubeId];
+          _cubes[idx].adjustQuantity(count, targetWeight: targetW);
+        }
+      });
+      log.isPlanned = true;
+      if (previousReaction != null) {
+        log.reaction = previousReaction;
+      } else if (log.reaction == '완식 (식사 완료)' || log.reaction.isEmpty) {
+        log.reaction = '[예정] 식단 계획';
+      }
+    });
+    _saveData();
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('↩️ [${log.time.month}/${log.time.day} ${log.mealType.label}] 식사 완료를 취소하고 차감된 큐브를 복구했습니다.'),
+        backgroundColor: const Color(0xFF334155),
+      ),
+    );
+  }
+
+  /// 증량/용량 변경 제작 완료 후, 예정된 식단 중 기존 용량으로 잡힌 계획이 있으면 일괄 변경 팝업 제안
+  void _maybePromptBulkUpgradePlannedMeals({
+    required String baseName,
+    required String displayName,
+    required int newWeight,
+  }) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final matchingCubes = _cubes.where((c) => getCanonicalBaseIngredient(c.name) == baseName).toList();
+
+    // 예정된 식단(오늘 미완료 + 내일 이후)을 날짜순으로 정렬
+    final upcomingLogs = _mealLogs.where((l) {
+      final logDay = DateTime(l.time.year, l.time.month, l.time.day);
+      return logDay.isAfter(today) || (logDay.isAtSameMomentAs(today) && l.isPlanned);
+    }).toList()
+      ..sort((a, b) => a.time.compareTo(b.time));
+
+    int? getMealWeightForBase(MealLog l) {
+      for (final mc in matchingCubes) {
+        if ((l.cubeUsage[mc.id] ?? 0) > 0 && l.cubeWeights.containsKey(mc.id)) {
+          return l.cubeWeights[mc.id]!;
+        }
+      }
+      for (final ing in l.ingredients) {
+        if (getCanonicalBaseIngredient(ing) == baseName) {
+          final mG = RegExp(r'(\d+)g').firstMatch(ing);
+          final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+          if (mG != null) {
+            final totG = int.tryParse(mG.group(1)!) ?? 0;
+            final cnt = mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
+            if (totG > 0 && cnt > 0) return totG ~/ cnt;
+          }
+        }
+      }
+      return null;
+    }
+
+    int getMealCountForBase(MealLog l) {
+      int sum = 0;
+      for (final mc in matchingCubes) {
+        sum += (l.cubeUsage[mc.id] ?? 0);
+      }
+      if (sum > 0) return sum;
+      int cntSum = 0;
+      for (final ing in l.ingredients) {
+        if (getCanonicalBaseIngredient(ing) == baseName) {
+          final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+          cntSum += mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
+        }
+      }
+      return cntSum > 0 ? cntSum : 1;
+    }
+
+    // 기존 다른 용량으로 계획된 예정 식단 수집
+    final List<MealLog> candidateMeals = [];
+    final Set<int> oldWeightsFound = {};
+    for (final l in upcomingLogs) {
+      final usesBase = l.ingredients.any((ing) => getCanonicalBaseIngredient(ing) == baseName) ||
+          matchingCubes.any((mc) => (l.cubeUsage[mc.id] ?? 0) > 0);
+      if (!usesBase) continue;
+      final mw = getMealWeightForBase(l);
+      if (mw != null && mw != newWeight) {
+        candidateMeals.add(l);
+        oldWeightsFound.add(mw);
+      }
+    }
+
+    if (candidateMeals.isEmpty) return;
+
+    // 보관함에 아직 남아있는 기존(다른) 용량 큐브 개수 계산
+    int remainingOtherWeightQty = 0;
+    for (final c in matchingCubes) {
+      if (c.isPlannedOnly || c.quantity <= 0) continue;
+      if (c.batches.isNotEmpty) {
+        for (final b in c.activeBatches) {
+          if (b.unitWeight != newWeight && b.daysRemaining >= 0) {
+            remainingOtherWeightQty += b.quantity;
+          }
+        }
+      } else if (c.unitWeight != newWeight && c.daysRemaining >= 0) {
+        remainingOtherWeightQty += c.quantity;
+      }
+    }
+
+    // 기존 용량 큐브가 남아 있을 경우, 앞선 식단에서 남은 기존 큐브를 먼저 소진한 뒤 변경할 대상 식단 계산
+    final List<MealLog> afterOldMeals = [];
+    if (remainingOtherWeightQty > 0) {
+      int leftOld = remainingOtherWeightQty;
+      for (final l in candidateMeals) {
+        final need = getMealCountForBase(l);
+        if (leftOld >= need) {
+          leftOld -= need;
+        } else {
+          leftOld = 0;
+          afterOldMeals.add(l);
+        }
+      }
+    }
+
+    final firstDt = candidateMeals.first.time;
+    final lastDt = candidateMeals.last.time;
+    final dateRangeStr = (firstDt.month == lastDt.month && firstDt.day == lastDt.day)
+        ? '${firstDt.month}/${firstDt.day}'
+        : '${firstDt.month}/${firstDt.day} ~ ${lastDt.month}/${lastDt.day}';
+    final oldWeightLabel = oldWeightsFound.map((w) => '${w}g').join(', ');
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          titlePadding: const EdgeInsets.fromLTRB(20, 20, 20, 10),
+          contentPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+          title: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEEF2FF),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.trending_up_rounded, color: Color(0xFF4F46E5), size: 22),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '이후 식단도 ${newWeight}g으로 변경할까요?',
+                  style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${getFoodEmoji(baseName)} $displayName ($oldWeightLabel → ${newWeight}g)',
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      '예정된 식단 중 기존 용량($oldWeightLabel)으로 잡힌 계획이 총 ${candidateMeals.length}건 ($dateRangeStr) 있습니다.',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF475569), height: 1.4),
+                    ),
+                    if (remainingOtherWeightQty > 0) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        '💡 보관함에 기존 용량 큐브가 ${remainingOtherWeightQty}개 남아 있어요.',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFFB45309)),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              if (remainingOtherWeightQty > 0 && afterOldMeals.isNotEmpty) ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: appPrimaryColor,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                    ),
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _applyBulkMealWeightUpdate(afterOldMeals, baseName, displayName, newWeight);
+                    },
+                    child: Text(
+                      '남은 ${remainingOtherWeightQty}개 먼저 쓰고 이후 ${afterOldMeals.length}건만 ${newWeight}g 변경 (추천)',
+                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF4338CA),
+                      side: const BorderSide(color: Color(0xFFC7D2FE)),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+                    ),
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _applyBulkMealWeightUpdate(candidateMeals, baseName, displayName, newWeight);
+                    },
+                    child: Text(
+                      '예정 식단 ${candidateMeals.length}건 모두 ${newWeight}g으로 일괄 변경',
+                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ] else ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: appPrimaryColor,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                    ),
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _applyBulkMealWeightUpdate(candidateMeals, baseName, displayName, newWeight);
+                    },
+                    child: Text(
+                      '예정 식단 ${candidateMeals.length}건 모두 ${newWeight}g으로 일괄 변경',
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('기존 그대로 유지', style: TextStyle(color: Color(0xFF64748B))),
+            ),
+          ],
+        ),
+      );
+    });
+  }
+
+  void _applyBulkMealWeightUpdate(
+    List<MealLog> targetMeals,
+    String baseName,
+    String displayName,
+    int newWeight,
+  ) {
+    final matchingCubes = _cubes.where((c) => getCanonicalBaseIngredient(c.name) == baseName).toList();
+    setState(() {
+      for (final l in targetMeals) {
+        int usageCnt = 0;
+        for (final mc in matchingCubes) {
+          final cnt = l.cubeUsage[mc.id] ?? 0;
+          if (cnt > 0) {
+            l.cubeWeights[mc.id] = newWeight;
+            usageCnt = cnt;
+          }
+        }
+
+        for (int i = 0; i < l.ingredients.length; i++) {
+          final ing = l.ingredients[i];
+          if (getCanonicalBaseIngredient(ing) == baseName) {
+            final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+            final cnt = mC != null ? (int.tryParse(mC.group(1)!) ?? (usageCnt > 0 ? usageCnt : 1)) : (usageCnt > 0 ? usageCnt : 1);
+            l.ingredients[i] = '$displayName ${newWeight * cnt}g ($cnt개)';
+          }
+        }
+
+        // 총 g수 자동 재계산
+        int newTotal = 0;
+        for (final ing in l.ingredients) {
+          final mG = RegExp(r'(\d+)g').firstMatch(ing);
+          if (mG != null) newTotal += int.tryParse(mG.group(1)!) ?? 0;
+        }
+        l.totalGrams = newTotal;
+      }
+    });
+    _saveData();
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('✨ 예정 식단 ${targetMeals.length}건의 $baseName 용량이 ${newWeight}g으로 일괄 변경되었습니다!'),
+        backgroundColor: appPrimaryColor,
+      ),
     );
   }
 
@@ -2452,6 +2780,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 _saveData();
               },
               onCompleteMeal: _completePlannedMeal,
+              onRevertCompletedMeal: _revertCompletedMeal,
               onUpdateReaction: (l, r) {
                 setState(() {
                   l.reaction = r;
@@ -2495,8 +2824,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 _saveData();
               },
               onAddCube: (c) {
+                final baseName = getCanonicalBaseIngredient(c.name);
+                final dispName = c.subOption.isNotEmpty ? '$baseName(${c.subOption})' : baseName;
                 setState(() {
-                  final baseName = getCanonicalBaseIngredient(c.name);
                   final existingIdx = _cubes.indexWhere((item) =>
                       getCanonicalBaseIngredient(item.name) == baseName &&
                       item.subOption == c.subOption &&
@@ -2514,8 +2844,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   _recordTriedIngredient(c.name, c.category, c.unitWeight);
                 });
                 _saveData();
+                if (!c.isPlannedOnly) {
+                  _maybePromptBulkUpgradePlannedMeals(
+                    baseName: baseName,
+                    displayName: dispName,
+                    newWeight: c.unitWeight,
+                  );
+                }
               },
               onEditCube: (c, n, cat, w, q, md, sl, subOpt, [targetBatchWeight]) {
+                final prevW = targetBatchWeight ?? c.unitWeight;
                 setState(() {
                   c.name = n;
                   c.category = cat;
@@ -2560,13 +2898,23 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   _recordTriedIngredient(n, cat, w);
                 });
                 _saveData();
+                if (w != prevW) {
+                  final baseName = getCanonicalBaseIngredient(n);
+                  final dispName = subOpt.isNotEmpty ? '$baseName($subOpt)' : baseName;
+                  _maybePromptBulkUpgradePlannedMeals(
+                    baseName: baseName,
+                    displayName: dispName,
+                    newWeight: w,
+                  );
+                }
               },
               onDiscardCube: (c) => _handleDiscardOrDeleteCube(c, isDiscardOnly: true),
               onDeleteCube: (c) => _handleDiscardOrDeleteCube(c, isDiscardOnly: false),
               onExtendCube: _extendCubeExpiry,
-              onRestock: (c, w, q, md, sl, subOpt, [replaceExisting = false]) {
+              onRestock: (c, w, q, md, sl, subOpt, [replaceExisting = false, silentBatch = false]) {
+                final baseName = getCanonicalBaseIngredient(c.name);
+                final newDisplayName = subOpt.isNotEmpty ? '$baseName($subOpt)' : baseName;
                 setState(() {
-                  final baseName = getCanonicalBaseIngredient(c.name);
                   final newExp = md.add(Duration(days: sl));
 
                   // 1) baseName과 subOption이 일치하는 실보유 큐브가 이미 있는지 확인
@@ -2607,7 +2955,6 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   }
 
                   // 2) 예정된 식단 중 이 기본 재료를 사용하는 항목이 있다면 선택한 부위/배죽으로 동기화
-                  final newDisplayName = subOpt.isNotEmpty ? '$baseName($subOpt)' : baseName;
                   final now = DateTime.now();
                   final today = DateTime(now.year, now.month, now.day);
                   for (var l in _mealLogs) {
@@ -2628,6 +2975,13 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   _recordTriedIngredient(baseName, c.category, w);
                 });
                 _saveData();
+                if (!silentBatch) {
+                  _maybePromptBulkUpgradePlannedMeals(
+                    baseName: baseName,
+                    displayName: newDisplayName,
+                    newWeight: w,
+                  );
+                }
               },
               onEditPlannedTopping: _editPlannedTopping,
               onDeletePlannedTopping: _deletePlannedTopping,
@@ -4280,6 +4634,7 @@ class MealCalendarTab extends StatefulWidget {
   final Function(MealLog, MealType, DateTime, String, int, Map<String, int>, List<String>, [String?, Map<String, int>?]) onEditMealFull;
   final Function(MealLog) onDeleteMeal;
   final Function(MealLog) onCompleteMeal;
+  final Function(MealLog)? onRevertCompletedMeal;
   final Function(MealLog, String) onUpdateReaction;
   final Function(MealLog, String, String)? onUpdateAllergyResult;
 
@@ -4295,6 +4650,7 @@ class MealCalendarTab extends StatefulWidget {
     required this.onEditMealFull,
     required this.onDeleteMeal,
     required this.onCompleteMeal,
+    this.onRevertCompletedMeal,
     required this.onUpdateReaction,
     this.onUpdateAllergyResult,
   });
@@ -5617,6 +5973,71 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
     );
   }
 
+  void _handleCompleteMealTap(MealLog l) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final mealDay = DateTime(l.time.year, l.time.month, l.time.day);
+    if (mealDay.isAfter(today)) {
+      final diff = mealDay.difference(today).inDays;
+      final dayLabel = diff == 1 ? '내일' : '$diff일 뒤';
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Text('미래 날짜 식사 완료 확인', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          content: Text(
+            '${l.time.month}월 ${l.time.day}일($dayLabel) ${l.mealType.label} 예정 식단입니다.\n\n실수로 누르신 게 아니라면 미리 [식사 완료] 처리하고 보관함 큐브를 차감할까요?',
+            style: const TextStyle(fontSize: 13, height: 1.45),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
+              onPressed: () {
+                Navigator.pop(ctx);
+                widget.onCompleteMeal(l);
+              },
+              child: const Text('식사 완료'),
+            ),
+          ],
+        ),
+      );
+    } else {
+      widget.onCompleteMeal(l);
+    }
+  }
+
+  void _confirmRevertMeal(MealLog l) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.undo_rounded, color: Color(0xFF475569), size: 20),
+            SizedBox(width: 8),
+            Text('식사 완료 취소 및 복구', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold)),
+          ],
+        ),
+        content: Text(
+          '${l.time.month}월 ${l.time.day}일 ${l.mealType.label}의 식사 완료 기록을 취소하고 다시 [식단 예정] 상태로 되돌릴까요?\n\n• 차감되었던 보관함 큐브 재고도 자동으로 복구됩니다.',
+          style: const TextStyle(fontSize: 12.5, height: 1.5, color: Color(0xFF334155)),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('닫기')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF334155), foregroundColor: Colors.white),
+            onPressed: () {
+              Navigator.pop(ctx);
+              widget.onRevertCompletedMeal?.call(l);
+            },
+            child: const Text('예정으로 복구'),
+          ),
+        ],
+      ),
+    );
+  }
+
   // 개별 식단 카드 (상단 첫 시도 뱃지, 알레르기 테스트, 영양 궁합 주의, 그램 수, 끼니 점, 필 태그 랩핑, 하단 액션)
   Widget _buildMealCard(MealLog l, List<String> news) {
     final hasNew = news.isNotEmpty;
@@ -5906,12 +6327,19 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                     onSelected: (val) {
                       if (val == 'edit') {
                         _showEditMealDialog(l);
+                      } else if (val == 'revert') {
+                        _confirmRevertMeal(l);
                       } else if (val == 'delete') {
                         widget.onDeleteMeal(l);
                       }
                     },
                     itemBuilder: (context) => [
                       const PopupMenuItem(value: 'edit', child: Text('수정', style: TextStyle(fontSize: 13))),
+                      if (!l.isPlanned)
+                        const PopupMenuItem(
+                          value: 'revert',
+                          child: Text('식사 완료 취소 (예정으로 복구)', style: TextStyle(fontSize: 13, color: Color(0xFF475569))),
+                        ),
                       const PopupMenuItem(value: 'delete', child: Text('삭제', style: TextStyle(fontSize: 13, color: Colors.red))),
                     ],
                   ),
@@ -6074,7 +6502,7 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                     if (l.isPlanned) ...[
                       const SizedBox(width: 6),
                       InkWell(
-                        onTap: () => widget.onCompleteMeal(l),
+                        onTap: () => _handleCompleteMealTap(l),
                         borderRadius: BorderRadius.circular(8),
                         child: Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -6082,7 +6510,22 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                             color: appPrimaryColor,
                             borderRadius: BorderRadius.circular(8),
                           ),
-                          child: const Text('식사 완료 기록', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.white)),
+                          child: const Text('식사 완료', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.white)),
+                        ),
+                      ),
+                    ] else ...[
+                      const SizedBox(width: 6),
+                      InkWell(
+                        onTap: () => _confirmRevertMeal(l),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFCBD5E1)),
+                          ),
+                          child: const Text('완료 취소', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF64748B))),
                         ),
                       ),
                     ],
@@ -6269,7 +6712,7 @@ class CubeStorageHubTab extends StatefulWidget {
   final Function(CubeItem) onDiscardCube;
   final Function(CubeItem) onDeleteCube;
   final Function(CubeItem, int) onExtendCube;
-  final Function(CubeItem, int, int, DateTime, int, String, [bool]) onRestock;
+  final Function(CubeItem, int, int, DateTime, int, String, [bool, bool]) onRestock;
   final Function(CubeItem, String, FoodCategory, int, String)? onEditPlannedTopping;
   final Function(CubeItem)? onDeletePlannedTopping;
 
@@ -7670,7 +8113,7 @@ class RestockPlanTab extends StatefulWidget {
   final List<CubeItem> cubes;
   final List<MealLog> mealLogs;
   final List<TriedIngredient> triedIngredients;
-  final Function(CubeItem, int, int, DateTime, int, String, [bool]) onRestock;
+  final Function(CubeItem, int, int, DateTime, int, String, [bool, bool]) onRestock;
   final Function(CubeItem, String, FoodCategory, int, String)? onEditPlannedTopping;
   final Function(CubeItem)? onDeletePlannedTopping;
 
@@ -8424,7 +8867,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
 
   void _simulateBatchRestock(List<_PlanDisplayItem> items) {
     for (var item in items) {
-      widget.onRestock(item.cube, item.cube.unitWeight, 6, DateTime.now(), 14, item.cube.subOption);
+      widget.onRestock(item.cube, item.cube.unitWeight, 6, DateTime.now(), 14, item.cube.subOption, false, true);
     }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
