@@ -779,6 +779,7 @@ class MealLog {
   Map<String, int> cubeUsage;
   Map<String, int> cubeWeights;
   int totalGrams;
+  int? eatenGrams;
   String reaction;
   bool isPlanned;
   String? allergyTestItem;
@@ -792,6 +793,7 @@ class MealLog {
     required this.cubeUsage,
     Map<String, int>? cubeWeights,
     required this.totalGrams,
+    this.eatenGrams,
     required this.reaction,
     required this.isPlanned,
     this.allergyTestItem,
@@ -806,6 +808,7 @@ class MealLog {
         'cubeUsage': cubeUsage,
         if (cubeWeights.isNotEmpty) 'cubeWeights': cubeWeights,
         'totalGrams': totalGrams,
+        if (eatenGrams != null) 'eatenGrams': eatenGrams,
         'reaction': reaction,
         'isPlanned': isPlanned,
         if (allergyTestItem != null) 'allergyTestItem': allergyTestItem,
@@ -820,6 +823,7 @@ class MealLog {
         cubeUsage: Map<String, int>.from(j['cubeUsage'] ?? {}),
         cubeWeights: Map<String, int>.from(j['cubeWeights'] ?? {}),
         totalGrams: j['totalGrams'],
+        eatenGrams: j['eatenGrams'] != null ? (j['eatenGrams'] as num).toInt() : null,
         reaction: j['reaction'],
         isPlanned: j['isPlanned'] ?? false,
         allergyTestItem: j['allergyTestItem'],
@@ -2206,7 +2210,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         }
       });
       log.isPlanned = false;
-      if (log.reaction.startsWith('[예정]') || log.reaction.contains('계획')) log.reaction = '완식 (식사 완료)';
+      // 식사 완료 시 '완식'을 자동 입력하지 않고, 계획 안내 문구만 비워 사용자가 [반응 기록]으로 직접 선택하도록 함
+      if (log.reaction.startsWith('[예정]') || log.reaction.contains('계획')) {
+        log.reaction = '';
+      }
     });
     _saveData();
     ScaffoldMessenger.of(context).clearSnackBars();
@@ -2781,9 +2788,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               },
               onCompleteMeal: _completePlannedMeal,
               onRevertCompletedMeal: _revertCompletedMeal,
-              onUpdateReaction: (l, r) {
+              onUpdateReaction: (l, r, [eatenG]) {
                 setState(() {
                   l.reaction = r;
+                  l.eatenGrams = eatenG;
                   l.cubeUsage.forEach((cubeId, count) {
                     final cIdx = _cubes.indexWhere((c) => c.id == cubeId);
                     if (cIdx != -1) {
@@ -4635,7 +4643,7 @@ class MealCalendarTab extends StatefulWidget {
   final Function(MealLog) onDeleteMeal;
   final Function(MealLog) onCompleteMeal;
   final Function(MealLog)? onRevertCompletedMeal;
-  final Function(MealLog, String) onUpdateReaction;
+  final Function(MealLog, String, [int?]) onUpdateReaction;
   final Function(MealLog, String, String)? onUpdateAllergyResult;
 
   const MealCalendarTab({
@@ -4666,7 +4674,7 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
 
   final List<String> _skinTags = ['피부 정상', '입주변 붉어짐', '두드러기/발진', '눈 비빔/가려움'];
   final List<String> _stoolTags = ['황금변', '된변', '무른변', '설사', '대변 X'];
-  final List<String> _attitudeTags = ['완식', '거의 다 먹음', '절반 남김', '뱉어냄'];
+  final List<String> _attitudeTags = ['완식', '거의 다 먹음', '절반 남김', '조금 먹음', '뱉어냄'];
 
   @override
   void initState() {
@@ -5454,37 +5462,387 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
   }
 
   void _showReactionDialog(MealLog log) {
-    final ctrl = TextEditingController(text: log.reaction);
+    // 기존 기록에서 선택된 태그와 자유 메모 분리 파싱
+    String? selectedAmount;
+    final Set<String> selectedSkins = {};
+    String? selectedStool;
+    final List<String> extraMemoParts = [];
+
+    if (log.reaction.trim().isNotEmpty &&
+        !log.reaction.startsWith('[예정]') &&
+        !log.reaction.contains('계획') &&
+        log.reaction != '반응 관찰 준비 완료') {
+      final tokens = log.reaction.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty);
+      for (final tok in tokens) {
+        final cleanedAmount = tok.replaceAll(RegExp(r'\s*\(.*?g.*?\)'), '').trim();
+        if (_attitudeTags.contains(cleanedAmount)) {
+          selectedAmount = cleanedAmount;
+        } else if (cleanedAmount == '완식 (식사 완료)') {
+          selectedAmount = '완식';
+        } else if (_skinTags.contains(tok)) {
+          selectedSkins.add(tok);
+        } else if (_stoolTags.contains(tok)) {
+          selectedStool = tok;
+        } else {
+          extraMemoParts.add(tok);
+        }
+      }
+    }
+
+    int? eatenGramsVal = log.eatenGrams;
+    bool hasUserEditedEaten = log.eatenGrams != null && log.eatenGrams != log.totalGrams;
+    final eatenCtrl = TextEditingController(
+      text: eatenGramsVal != null ? '$eatenGramsVal' : '',
+    );
+    final memoCtrl = TextEditingController(text: extraMemoParts.join(', '));
+
+    int suggestedGramsForAmount(String amount) {
+      final total = log.totalGrams > 0 ? log.totalGrams : 100;
+      if (amount == '완식') return total;
+      if (amount == '거의 다 먹음') return ((total * 0.85) / 5).round() * 5;
+      if (amount == '절반 남김') return ((total * 0.5) / 5).round() * 5;
+      if (amount == '조금 먹음') return ((total * 0.25) / 5).round() * 5;
+      return ((total * 0.1) / 5).round() * 5;
+    }
+
+    bool isPartialAmount(String? amount) =>
+        amount != null && amount != '완식';
+
+    bool isSkinAlertTag(String tag) => tag != '피부 정상';
+
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text('반응 및 알레르기 기록', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Wrap(
-              spacing: 4,
-              children: [..._skinTags, ..._stoolTags, ..._attitudeTags].map((t) => ActionChip(
-                label: Text(t, style: const TextStyle(fontSize: 11)),
-                onPressed: () => ctrl.text = ctrl.text.isEmpty ? t : '${ctrl.text}, $t',
-              )).toList(),
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDState) {
+          void adjustEaten(int delta) {
+            final cur = int.tryParse(eatenCtrl.text.trim()) ??
+                (eatenGramsVal ?? log.totalGrams);
+            final next = (cur + delta).clamp(0, log.totalGrams > 0 ? log.totalGrams + 100 : 500);
+            setDState(() {
+              eatenGramsVal = next;
+              eatenCtrl.text = '$next';
+              hasUserEditedEaten = true;
+            });
+          }
+
+          return AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+            titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+            contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
+            title: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('식사량 및 반응 기록', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold)),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: appLightAccentColor,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '준비 ${log.totalGrams}g',
+                    style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: appTextColor),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 8),
-            TextField(controller: ctrl, decoration: const InputDecoration(labelText: '메모')),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
-            onPressed: () {
-              widget.onUpdateReaction(log, ctrl.text.trim());
-              Navigator.pop(ctx);
-            },
-            child: const Text('저장'),
-          ),
-        ],
+            content: SizedBox(
+              width: double.maxFinite,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // 1. 식사량 섹션
+                    const Text(
+                      '🍽️ 식사량',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: _attitudeTags.map((t) {
+                        final isSel = selectedAmount == t;
+                        return InkWell(
+                          onTap: () {
+                            setDState(() {
+                              if (isSel) {
+                                selectedAmount = null;
+                                eatenGramsVal = null;
+                                eatenCtrl.clear();
+                              } else {
+                                selectedAmount = t;
+                                if (t == '완식') {
+                                  eatenGramsVal = log.totalGrams;
+                                  eatenCtrl.text = '${log.totalGrams}';
+                                } else {
+                                  final sug = hasUserEditedEaten && eatenGramsVal != null
+                                      ? eatenGramsVal!
+                                      : suggestedGramsForAmount(t);
+                                  eatenGramsVal = sug;
+                                  eatenCtrl.text = '$sug';
+                                }
+                              }
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: isSel ? appPrimaryColor : const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: isSel ? appPrimaryColor : const Color(0xFFE2E8F0),
+                              ),
+                            ),
+                            child: Text(
+                              t,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: isSel ? FontWeight.w800 : FontWeight.w600,
+                                color: isSel ? Colors.white : const Color(0xFF334155),
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+
+                    // '거의 다 먹음' 등 부분 섭취 선택 시 실제 먹은 양(g) 기록/수정 영역
+                    if (isPartialAmount(selectedAmount)) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(11),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFFFBEB),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: const Color(0xFFFDE68A), width: 1.3),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text(
+                                  '🥄 실제 먹은 양 기록 (g)',
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: Color(0xFF92400E)),
+                                ),
+                                Text(
+                                  '총 준비량 ${log.totalGrams}g',
+                                  style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: Color(0xFFB45309)),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    controller: eatenCtrl,
+                                    keyboardType: TextInputType.number,
+                                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                                    onChanged: (val) {
+                                      eatenGramsVal = int.tryParse(val.trim());
+                                      hasUserEditedEaten = true;
+                                    },
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                      filled: true,
+                                      fillColor: Colors.white,
+                                      suffixText: 'g',
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(10),
+                                        borderSide: const BorderSide(color: Color(0xFFFCD34D)),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                ...[-10, -5, 5, 10].map((d) => Padding(
+                                  padding: const EdgeInsets.only(left: 3),
+                                  child: InkWell(
+                                    onTap: () => adjustEaten(d),
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: const Color(0xFFFDE68A)),
+                                      ),
+                                      child: Text(
+                                        d > 0 ? '+$d' : '$d',
+                                        style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: Color(0xFF92400E)),
+                                      ),
+                                    ),
+                                  ),
+                                )),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+
+                    const Divider(height: 20),
+
+                    // 2. 피부 반응 섹션
+                    const Text(
+                      '🌸 피부 반응 (복수 선택 가능)',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: _skinTags.map((t) {
+                        final isSel = selectedSkins.contains(t);
+                        final isAlert = isSkinAlertTag(t);
+                        final activeColor = isAlert ? const Color(0xFFE11D48) : const Color(0xFF16A34A);
+                        return InkWell(
+                          onTap: () {
+                            setDState(() {
+                              if (isSel) {
+                                selectedSkins.remove(t);
+                              } else {
+                                if (t == '피부 정상') {
+                                  selectedSkins.clear();
+                                  selectedSkins.add(t);
+                                } else {
+                                  selectedSkins.remove('피부 정상');
+                                  selectedSkins.add(t);
+                                }
+                              }
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: isSel ? activeColor : const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: isSel ? activeColor : const Color(0xFFE2E8F0),
+                              ),
+                            ),
+                            child: Text(
+                              t,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: isSel ? FontWeight.w800 : FontWeight.w600,
+                                color: isSel ? Colors.white : const Color(0xFF334155),
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+
+                    const Divider(height: 20),
+
+                    // 3. 변 상태 섹션
+                    const Text(
+                      '💩 변 상태',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: _stoolTags.map((t) {
+                        final isSel = selectedStool == t;
+                        final isAlert = t == '설사';
+                        final activeColor = isAlert ? const Color(0xFFE11D48) : const Color(0xFFD97706);
+                        return InkWell(
+                          onTap: () {
+                            setDState(() {
+                              selectedStool = isSel ? null : t;
+                            });
+                          },
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: isSel ? activeColor : const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: isSel ? activeColor : const Color(0xFFE2E8F0),
+                              ),
+                            ),
+                            child: Text(
+                              t,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: isSel ? FontWeight.w800 : FontWeight.w600,
+                                color: isSel ? Colors.white : const Color(0xFF334155),
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: memoCtrl,
+                      style: const TextStyle(fontSize: 12.5),
+                      decoration: InputDecoration(
+                        labelText: '📝 추가 메모 (선택)',
+                        hintText: '예: 잘 받아먹음, 중간에 졸려함',
+                        hintStyle: const TextStyle(fontSize: 11, color: Colors.grey),
+                        isDense: true,
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('취소')),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
+                onPressed: () {
+                  final List<String> parts = [];
+                  int? finalEatenGrams;
+
+                  if (selectedAmount != null) {
+                    if (selectedAmount == '완식') {
+                      parts.add('완식');
+                      finalEatenGrams = log.totalGrams;
+                    } else {
+                      final parsedG = int.tryParse(eatenCtrl.text.trim());
+                      finalEatenGrams = parsedG;
+                      if (parsedG != null && parsedG >= 0) {
+                        parts.add('$selectedAmount (${parsedG}g)');
+                      } else {
+                        parts.add(selectedAmount!);
+                      }
+                    }
+                  }
+                  if (selectedSkins.isNotEmpty) {
+                    parts.addAll(selectedSkins);
+                  }
+                  if (selectedStool != null) {
+                    parts.add(selectedStool!);
+                  }
+                  final extra = memoCtrl.text.trim();
+                  if (extra.isNotEmpty) {
+                    parts.add(extra);
+                  }
+
+                  widget.onUpdateReaction(log, parts.join(', '), finalEatenGrams);
+                  Navigator.pop(ctx);
+                },
+                child: const Text('저장'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -6311,7 +6669,9 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                       border: Border.all(color: appPrimaryColor.withOpacity(0.3)),
                     ),
                     child: Text(
-                      '${l.totalGrams}g',
+                      (l.eatenGrams != null && l.eatenGrams != l.totalGrams)
+                          ? '${l.eatenGrams}g / ${l.totalGrams}g'
+                          : '${l.totalGrams}g',
                       style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: appTextColor),
                     ),
                   ),
@@ -6425,7 +6785,9 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                 Expanded(
                   child: Text(
                     l.reaction.isEmpty
-                        ? (hasNew && l.isPlanned ? '반응 관찰 준비 완료' : '특이사항 없음')
+                        ? (l.isPlanned
+                            ? (hasNew ? '반응 관찰 준비 완료' : '식단 예정')
+                            : '반응 미기록')
                         : l.reaction,
                     style: TextStyle(
                       fontSize: 10.5,
