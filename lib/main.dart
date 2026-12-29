@@ -8135,9 +8135,12 @@ class RestockPlanTab extends StatefulWidget {
   }) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
+    // 냉동 큐브 권장 소비기한(14일) 기준: 오늘 포함 2주(14일) 이내 식단만 집계하여 과다 제작/폐기 방지
+    final twoWeeksLimit = today.add(const Duration(days: 14));
 
     final upcomingLogs = mealLogs.where((l) {
       final logDay = DateTime(l.time.year, l.time.month, l.time.day);
+      if (!logDay.isBefore(twoWeeksLimit)) return false;
       final isFutureDay = logDay.isAfter(today);
       final isTodayUncompleted = logDay.isAtSameMomentAs(today) && l.isPlanned;
       return isFutureDay || isTodayUncompleted;
@@ -8266,7 +8269,7 @@ class RestockPlanTab extends StatefulWidget {
         items.add(_PlanDisplayItem(
           cube: upgradeCube,
           urgency: '📈 ${reqW}g 증량 · $dLabel',
-          deadline: '${firstDt.month}월 ${firstDt.day}일 식단 (${reqW}g × ${needQty}개 제작 필요)',
+          deadline: '${firstDt.month}월 ${firstDt.day}일 식단 (2주 이내 ${reqW}g × ${needQty}개 필요)',
           color: d <= 1 ? const Color(0xFFE53935) : const Color(0xFF4F46E5),
           priorityTier: tier,
           score: d,
@@ -8319,7 +8322,7 @@ class RestockPlanTab extends StatefulWidget {
           items.add(_PlanDisplayItem(
             cube: representativeCube,
             urgency: urgLabel,
-            deadline: '${nextUse.month}월 ${nextUse.day}일 식단 예정 (${primaryWeight}g × ${totalNeedQty}개 필요)',
+            deadline: '${nextUse.month}월 ${nextUse.day}일 식단 (2주 이내 ${primaryWeight}g × ${totalNeedQty}개 필요)',
             color: (d <= 1 || hasExpiredInFreezer)
                 ? const Color(0xFFE53935)
                 : (d == 2 ? const Color(0xFFEA580C) : const Color(0xFF64748B)),
@@ -8418,7 +8421,7 @@ class RestockPlanTab extends StatefulWidget {
         items.add(_PlanDisplayItem(
           cube: representativeCube,
           urgency: urgLabel,
-          deadline: '${shortageDate.month}월 ${shortageDate.day}일 부족 예정 (잔여 ${totalOwnedQty}개 · ${lackQty}개 부족)',
+          deadline: '${shortageDate.month}월 ${shortageDate.day}일 부족 (잔여 ${totalOwnedQty}개 · 2주 내 ${lackQty}개 부족)',
           color: d <= 1
               ? const Color(0xFFE53935)
               : (d == 2 ? const Color(0xFFEA580C) : (isLowStock ? const Color(0xFFD97706) : const Color(0xFF64748B))),
@@ -8481,7 +8484,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
 
   void _showRestockDialog(CubeItem c, {int? suggestedQty}) {
     final weightCtrl = TextEditingController(text: '${c.unitWeight}');
-    final qtyCtrl = TextEditingController(text: '${suggestedQty != null && suggestedQty > 6 ? suggestedQty : 6}');
+    final qtyCtrl = TextEditingController(text: '${suggestedQty != null && suggestedQty > 0 ? suggestedQty : 6}');
     DateTime mDate = DateTime.now();
     int shelfDays = 14;
     String selectedSubOption = c.subOption;
@@ -8867,11 +8870,12 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
 
   void _simulateBatchRestock(List<_PlanDisplayItem> items) {
     for (var item in items) {
-      widget.onRestock(item.cube, item.cube.unitWeight, 6, DateTime.now(), 14, item.cube.subOption, false, true);
+      final qty = (item.suggestedQty != null && item.suggestedQty! > 0) ? item.suggestedQty! : 6;
+      widget.onRestock(item.cube, item.cube.unitWeight, qty, DateTime.now(), 14, item.cube.subOption, false, true);
     }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('🎉 총 ${items.length}가지 큐브가 보관함에 6개씩 일괄 등록되었습니다!'),
+        content: Text('🎉 총 ${items.length}가지 큐브가 2주 이내 필요 수량 기준으로 일괄 등록되었습니다!'),
         backgroundColor: appPrimaryColor,
       ),
     );
@@ -8948,7 +8952,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
                   children: [
                     Text('총 ${filteredItems.length}가지 큐브 제작 필요', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF0F172A))),
                     const SizedBox(height: 1),
-                    const Text('내일 필요·기한 임박 → D-2 임박 → 잔여 3개 이하 순', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
+                    const Text('2주 이내 식단 기준 · 내일 필요·기한 임박 → D-2 → 잔여 3개 이하 순', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
                   ],
                 ),
                 if (filteredItems.isNotEmpty)
