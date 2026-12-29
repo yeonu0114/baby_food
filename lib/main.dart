@@ -170,16 +170,16 @@ String getFoodEmoji(String name) {
 
 FoodCategory guessCategoryByName(String name) {
   final n = name.trim();
-  if (n.contains('쌀') || n.contains('오트밀') || n.contains('현미') || n.contains('보리') || n.contains('밀가루')) return FoodCategory.grain;
-  if (n.contains('소고기') || n.contains('안심') || n.contains('닭') || n.contains('계란') || n.contains('노른자') || n.contains('두부') || n.contains('대두') || n.contains('생선') || n.contains('치즈')) return FoodCategory.meat;
-  if (n.contains('사과') || n.contains('배') || n.contains('바나나') || n.contains('블루베리') || n.contains('자두') || n.contains('복숭아')) return FoodCategory.fruit;
+  if (n.contains('쌀') || n.contains('오트밀') || n.contains('오트') || n.contains('현미') || n.contains('보리') || n.contains('귀리') || n.contains('찹쌀') || n.contains('밀가루') || n.contains('배죽') || n.contains('미음') || n.contains('진밥')) return FoodCategory.grain;
+  if (n.contains('소고기') || n.contains('쇠고기') || n.contains('우둔') || n.contains('홍두깨') || n.contains('설도') || n.contains('안심') || n.contains('닭') || n.contains('고기') || n.contains('계란') || n.contains('달걀') || n.contains('노른자') || n.contains('난황') || n.contains('난백') || n.contains('두부') || n.contains('대두') || n.contains('생선') || n.contains('대구') || n.contains('가자미') || n.contains('연어') || n.contains('새우') || n.contains('치즈')) return FoodCategory.meat;
+  if (n.contains('사과') || (n.contains('배') && !n.contains('배죽') && !n.contains('양배추') && !n.contains('배추')) || n.contains('바나나') || n.contains('블루베리') || n.contains('자두') || n.contains('복숭아')) return FoodCategory.fruit;
   return FoodCategory.vegetable;
 }
 
 const List<String> kGrainPorridgeOptions = [
   '20배죽',
   '16배죽',
-  '10배죽(권장)',
+  '10배죽',
   '8배죽',
   '5배죽',
   '진밥',
@@ -218,8 +218,8 @@ const List<String> kAllergyDoseOptions = [
 
 /// 식재료명에서 배죽, 부위, 괄호 표기 등을 제거하고 근본 식재료(쌀, 소고기, 오트밀 등)를 추출
 String getCanonicalBaseIngredient(String rawName) {
-  // 1. 괄호 내용 제거: '쌀죽(10배죽)' -> '쌀죽', '소고기(안심)' -> '소고기'
-  String s = rawName.replaceAll(RegExp(r'\(.*?\)'), '').trim();
+  // 1. 괄호 내용 및 짝이 안 맞는 잔여 괄호('현미)' 등) 제거
+  String s = rawName.replaceAll(RegExp(r'\(.*?\)'), '').replaceAll(RegExp(r'[()]'), '').trim();
   // 2. 이모지 제거
   s = s.replaceAll(RegExp(r'[\u{1F300}-\u{1F9FF}]', unicode: true), '').trim();
   // 3. g(그램), 개수 표기 제거: '10g (1개)'
@@ -229,10 +229,13 @@ String getCanonicalBaseIngredient(String rawName) {
   // 숫자나 단위만 남아 식재료명이 없는 경우 무효 처리
   if (s.isEmpty || RegExp(r'^\d+').hasMatch(s)) return '';
 
-  // 4. 이유식 대표 식재료 표준 그룹핑
+  // 4. 이유식 대표 식재료 표준 그룹핑 (현미·오트밀 등 특수 곡류를 일반 쌀/미음/배죽보다 먼저 판별!)
+  if (s.contains('현미')) return '현미';
+  if (s.contains('오트밀') || s.contains('오트') || s.contains('귀리')) return '오트밀';
+  if (s.contains('보리')) return '보리';
+  if (s.contains('찹쌀')) return '찹쌀';
   if (s.contains('쌀') || s.contains('배죽') || s == '진밥' || s.contains('미음')) return '쌀';
   if (s.contains('소고기') || s.contains('쇠고기') || s.contains('우둔') || s.contains('홍두깨') || s.contains('설도') || (s.contains('안심') && !s.contains('닭'))) return '소고기';
-  if (s.contains('오트밀') || s.contains('오트')) return '오트밀';
   if (s.contains('닭') || s.contains('치킨')) return '닭고기';
   if (s.contains('단호박') || (s.contains('호박') && !s.contains('애호박'))) return '단호박';
   if (s.contains('애호박')) return '애호박';
@@ -437,6 +440,27 @@ String getBabyWeaningStage(DateTime? birthDate) {
   if (days < 270) return '중기';
   if (days < 360) return '후기';
   return '완료기';
+}
+
+/// 이유식 단계 및 끼니(간식 포함)별 1회 권장 섭취량(g)
+({String rangeLabel, int targetMax}) getRecommendedBowlGrams(String stage, MealType mealType) {
+  if (mealType == MealType.snack) {
+    return (rangeLabel: '30~50g', targetMax: 50);
+  }
+  switch (stage) {
+    case '초기 1단계':
+      return (rangeLabel: '50~80g', targetMax: 80);
+    case '초기 2단계':
+      return (rangeLabel: '70~100g', targetMax: 100);
+    case '중기':
+      return (rangeLabel: '100~120g', targetMax: 120);
+    case '후기':
+      return (rangeLabel: '130~150g', targetMax: 150);
+    case '완료기':
+      return (rangeLabel: '150~180g', targetMax: 180);
+    default:
+      return (rangeLabel: '80~100g', targetMax: 100);
+  }
 }
 
 class TriedIngredient {
@@ -749,6 +773,7 @@ class CubeItem {
       rawName = match.group(1)!.trim();
       subOpt = match.group(2)!.trim();
     }
+    rawName = rawName.replaceAll(RegExp(r'[()]'), '').trim();
     List<CubeBatch>? parsedBatches;
     if (j['batches'] is List) {
       parsedBatches = (j['batches'] as List)
@@ -1018,29 +1043,73 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   void _sanitizeAndMigrateData() {
     bool changed = false;
 
-    // 1. _cubes 정제: 이름 빈 것 제거 및 '대두' -> '완두콩' 통합
+    // 1. _cubes 정제:
+    //    - 이름 빈 것 제거, 짝 안 맞는 잔여 괄호('현미)' 등) 제거, '대두' -> '완두콩' 통합
+    //    - 곡류(쌀/현미/오트밀 등)는 배죽(subOption)이 바뀌어도 1개 카드로 단일 통합 + ID 매핑 유지!
     final List<CubeItem> cleanCubes = [];
+    final Map<String, String> idRemap = {}; // mergedOldCubeId -> keptCubeId
+
     for (var c in _cubes) {
-      if (c.name.trim().isEmpty) {
+      final cleanedName = c.name.replaceAll(RegExp(r'[()]'), '').trim();
+      if (cleanedName != c.name) {
+        c.name = cleanedName;
+        changed = true;
+      }
+      if (c.name.isEmpty) {
         changed = true;
         continue;
       }
-      if (c.name.trim() == '대두' || c.name.contains('대두')) {
+      if (c.name == '대두' || c.name.contains('대두')) {
         c.name = c.name.replaceAll('대두', '완두콩');
         changed = true;
       }
-      final existingIdx = cleanCubes.indexWhere((item) =>
-          item.name == c.name &&
-          item.subOption == c.subOption &&
-          item.isPlannedOnly == c.isPlannedOnly);
+      if (c.subOption.contains('10배죽(권장)')) {
+        c.subOption = c.subOption.replaceAll('10배죽(권장)', '10배죽');
+        changed = true;
+      }
+
+      final cBase = getCanonicalBaseIngredient(c.name);
+      final isGrain = c.category == FoodCategory.grain ||
+          cBase == '쌀' ||
+          cBase == '현미' ||
+          cBase == '오트밀' ||
+          cBase == '보리' ||
+          cBase == '찹쌀';
+
+      // 곡류는 배죽(subOption)이 달라도 같은 대표 곡류(쌀/현미/오트밀)끼리 1개 카드로 통합
+      // 일반 재료는 이름+옵션이 같거나, 같은 대표 재료 중 한쪽이 재고 0개(소진)인 경우 통합
+      final existingIdx = cleanCubes.indexWhere((item) {
+        final itemBase = getCanonicalBaseIngredient(item.name);
+        if (isGrain && itemBase == cBase) return true;
+        if (item.name == c.name && item.subOption == c.subOption && item.isPlannedOnly == c.isPlannedOnly) {
+          return true;
+        }
+        if (itemBase == cBase && itemBase.isNotEmpty && (item.quantity == 0 || c.quantity == 0)) {
+          return true;
+        }
+        return false;
+      });
+
       if (existingIdx != -1) {
+        final kept = cleanCubes[existingIdx];
+        idRemap[c.id] = kept.id;
+        // 새로 합쳐지는 쪽이 실보유 재고가 있고 더 최신 옵션(배죽/부위)을 갖고 있으면 반영
+        if (c.quantity > 0 && c.subOption.isNotEmpty && (kept.quantity == 0 || c.madeDate.isAfter(kept.madeDate))) {
+          kept.subOption = c.subOption;
+        }
+        if (isGrain && cBase == '쌀' && kept.name != '쌀죽') {
+          kept.name = '쌀죽';
+        } else if (isGrain && cBase.isNotEmpty && cBase != '쌀') {
+          kept.name = cBase;
+        }
         if (c.batches.isNotEmpty) {
           for (final b in c.batches) {
-            cleanCubes[existingIdx].addOrMergeBatch(b.unitWeight, b.quantity, b.madeDate, b.expireDate);
+            kept.addOrMergeBatch(b.unitWeight, b.quantity, b.madeDate, b.expireDate);
           }
         } else if (c.quantity > 0) {
-          cleanCubes[existingIdx].addOrMergeBatch(c.unitWeight, c.quantity, c.madeDate, c.expireDate);
+          kept.addOrMergeBatch(c.unitWeight, c.quantity, c.madeDate, c.expireDate);
         }
+        if (!c.isPlannedOnly) kept.isPlannedOnly = false;
         changed = true;
       } else {
         cleanCubes.add(c);
@@ -1048,7 +1117,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     }
     _cubes = cleanCubes;
 
-    // 2. _mealLogs 정제: 식재료명 없는 "10g 1개" 항목 제거 및 '대두' -> '완두콩' 통일
+    // 2. _mealLogs 정제: 식재료명 없는 항목 제거, '현미)' 등 깨진 괄호 정제, 병합된 큐브 ID 리매핑
     for (var m in _mealLogs) {
       final List<String> cleanIngs = [];
       for (var ing in m.ingredients) {
@@ -1058,6 +1127,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             .replaceAll(RegExp(r'\s*\(\d+개\)'), '')
             .replaceAll(RegExp(r'\s*\(\d+배죽\)'), '')
             .replaceAll(RegExp(r'\s*\d+개'), '')
+            .replaceAll(RegExp(r'[()]'), '')
             .trim();
 
         // 식재료명 없이 '10g 1개' 등 숫자/단위만 남은 비정상 항목 삭제
@@ -1069,6 +1139,19 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         String unified = ing;
         if (unified.contains('대두')) {
           unified = unified.replaceAll('대두', '완두콩');
+          changed = true;
+        }
+        if (unified.contains('10배죽(권장)')) {
+          unified = unified.replaceAll('10배죽(권장)', '10배죽');
+          changed = true;
+        }
+        // 식재료명 뒤에 붙은 짝 안 맞는 닫는 괄호 정제 (예: '현미) 30g' -> '현미 30g')
+        final fixedParen = unified.replaceAllMapped(
+          RegExp(r'^([^\s(]+)\)(\s)'),
+          (match) => '${match.group(1)}${match.group(2)}',
+        );
+        if (fixedParen != unified) {
+          unified = fixedParen;
           changed = true;
         }
         cleanIngs.add(unified);
@@ -1087,17 +1170,30 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         m.ingredients = cleanIngs;
       }
 
-      // 유효하지 않은 cubeUsage ID 제거
+      // 병합된 큐브 ID를 유지된 ID로 리매핑 + 유효하지 않은 cubeUsage ID 정리
       final Map<String, int> cleanUsage = {};
+      final Map<String, int> cleanWeights = {};
       m.cubeUsage.forEach((cubeId, count) {
-        final hasCube = _cubes.any((c) => c.id == cubeId && c.name.trim().isNotEmpty);
-        if (hasCube && count > 0) {
-          cleanUsage[cubeId] = count;
+        if (count <= 0) {
+          changed = true;
+          return;
+        }
+        final mappedId = idRemap[cubeId] ?? cubeId;
+        if (mappedId != cubeId) changed = true;
+        final hasCube = _cubes.any((c) => c.id == mappedId && c.name.trim().isNotEmpty);
+        if (hasCube) {
+          cleanUsage[mappedId] = (cleanUsage[mappedId] ?? 0) + count;
+          if (m.cubeWeights.containsKey(cubeId)) {
+            cleanWeights[mappedId] = m.cubeWeights[cubeId]!;
+          }
         } else {
           changed = true;
         }
       });
       m.cubeUsage = cleanUsage;
+      if (cleanWeights.isNotEmpty || m.cubeWeights.isNotEmpty) {
+        m.cubeWeights = cleanWeights;
+      }
 
       if (m.allergyTestItem != null && m.allergyTestItem!.contains('대두')) {
         m.allergyTestItem = m.allergyTestItem!.replaceAll('대두', '완두콩');
@@ -1108,13 +1204,24 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     // 3. _triedIngredients 정제
     final List<TriedIngredient> cleanTried = [];
     for (var t in _triedIngredients) {
-      if (t.name.trim().isEmpty) {
+      final cleanedTName = t.name.replaceAll(RegExp(r'[()]'), '').trim();
+      if (cleanedTName != t.name) {
+        t.name = cleanedTName;
+        changed = true;
+      }
+      if (t.name.isEmpty) {
         changed = true;
         continue;
       }
-      if (t.name.trim() == '대두' || t.name.contains('대두')) {
+      if (t.name == '대두' || t.name.contains('대두')) {
         t.name = t.name.replaceAll('대두', '완두콩');
         changed = true;
+      }
+      for (int i = 0; i < t.subOptions.length; i++) {
+        if (t.subOptions[i].contains('10배죽(권장)')) {
+          t.subOptions[i] = t.subOptions[i].replaceAll('10배죽(권장)', '10배죽');
+          changed = true;
+        }
       }
       final existingIdx = cleanTried.indexWhere((item) =>
           item.name == t.name || getCanonicalBaseIngredient(item.name) == getCanonicalBaseIngredient(t.name));
@@ -2196,19 +2303,72 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   void _completePlannedMeal(MealLog log) {
     final prevReaction = log.reaction;
     setState(() {
+      final Set<String> deductedBases = {};
+      final Map<String, int> updatedUsage = {};
+      final Map<String, int> updatedWeights = Map<String, int>.from(log.cubeWeights);
+
       log.cubeUsage.forEach((cubeId, count) {
-        final idx = _cubes.indexWhere((c) => c.id == cubeId);
+        if (count <= 0) return;
+        int idx = _cubes.indexWhere((c) => c.id == cubeId);
+
+        // ID로 찾은 큐브가 없거나 재고가 0개인데 같은 대표 식재료(예: 배죽 바뀐 현미/쌀죽)에 보유 재고가 있으면 자동 폴백 차감!
+        if (idx == -1 || _cubes[idx].quantity <= 0) {
+          final hintBase = idx != -1 ? getCanonicalBaseIngredient(_cubes[idx].name) : '';
+          if (hintBase.isNotEmpty) {
+            final fallbackIdx = _cubes.indexWhere(
+              (c) => !c.isPlannedOnly && c.quantity > 0 && getCanonicalBaseIngredient(c.name) == hintBase,
+            );
+            if (fallbackIdx != -1) {
+              idx = fallbackIdx;
+            }
+          }
+        }
+
         if (idx != -1) {
+          final targetCube = _cubes[idx];
           final targetW = log.cubeWeights[cubeId];
-          _cubes[idx].adjustQuantity(-count, targetWeight: targetW);
+          targetCube.adjustQuantity(-count, targetWeight: targetW);
+          updatedUsage[targetCube.id] = (updatedUsage[targetCube.id] ?? 0) + count;
+          if (targetW != null) updatedWeights[targetCube.id] = targetW;
+          deductedBases.add(getCanonicalBaseIngredient(targetCube.name));
           _recordTriedIngredient(
-            _cubes[idx].name,
-            _cubes[idx].category,
-            targetW ?? _cubes[idx].unitWeight,
+            targetCube.name,
+            targetCube.category,
+            targetW ?? targetCube.unitWeight,
             reaction: log.reaction,
           );
         }
       });
+
+      // 과거 식단 중 cubeUsage ID가 유실됐지만 ingredients에 포함된 식재료도 대표 식재료명 기준으로 차감 보정!
+      for (final ing in log.ingredients) {
+        if (ing.contains('알러지') || ing.contains('알레르기')) continue;
+        final base = getCanonicalBaseIngredient(ing);
+        if (base.isEmpty || deductedBases.contains(base)) continue;
+        final matchIdx = _cubes.indexWhere(
+          (c) => !c.isPlannedOnly && c.quantity > 0 && getCanonicalBaseIngredient(c.name) == base,
+        );
+        if (matchIdx != -1) {
+          final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+          final cnt = mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
+          final targetCube = _cubes[matchIdx];
+          targetCube.adjustQuantity(-cnt);
+          updatedUsage[targetCube.id] = (updatedUsage[targetCube.id] ?? 0) + cnt;
+          deductedBases.add(base);
+          _recordTriedIngredient(
+            targetCube.name,
+            targetCube.category,
+            targetCube.unitWeight,
+            reaction: log.reaction,
+          );
+        }
+      }
+
+      if (updatedUsage.isNotEmpty) {
+        log.cubeUsage = updatedUsage;
+        log.cubeWeights = updatedWeights;
+      }
+
       log.isPlanned = false;
       // 식사 완료 시 '완식'을 자동 입력하지 않고, 계획 안내 문구만 비워 사용자가 [반응 기록]으로 직접 선택하도록 함
       if (log.reaction.startsWith('[예정]') || log.reaction.contains('계획')) {
@@ -2832,14 +2992,25 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 _saveData();
               },
               onAddCube: (c) {
+                c.name = c.name.replaceAll(RegExp(r'[()]'), '').trim();
                 final baseName = getCanonicalBaseIngredient(c.name);
                 final dispName = c.subOption.isNotEmpty ? '$baseName(${c.subOption})' : baseName;
+                final isGrain = c.category == FoodCategory.grain ||
+                    baseName == '쌀' ||
+                    baseName == '현미' ||
+                    baseName == '오트밀';
                 setState(() {
-                  final existingIdx = _cubes.indexWhere((item) =>
-                      getCanonicalBaseIngredient(item.name) == baseName &&
-                      item.subOption == c.subOption &&
-                      !item.isPlannedOnly);
+                  final existingIdx = _cubes.indexWhere((item) {
+                    final itemBase = getCanonicalBaseIngredient(item.name);
+                    if (itemBase != baseName) return false;
+                    // 곡류는 배죽이 바뀌어도 기존 카드를 그대로 유지·업데이트!
+                    if (isGrain) return true;
+                    return item.subOption == c.subOption && !item.isPlannedOnly;
+                  });
                   if (existingIdx != -1 && !c.isPlannedOnly) {
+                    if (c.subOption.isNotEmpty) {
+                      _cubes[existingIdx].subOption = c.subOption;
+                    }
                     _cubes[existingIdx].addOrMergeBatch(
                       c.unitWeight,
                       c.quantity,
@@ -2921,15 +3092,40 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               onExtendCube: _extendCubeExpiry,
               onRestock: (c, w, q, md, sl, subOpt, [replaceExisting = false, silentBatch = false]) {
                 final baseName = getCanonicalBaseIngredient(c.name);
-                final newDisplayName = subOpt.isNotEmpty ? '$baseName($subOpt)' : baseName;
+                final canonicalDisplayBase = baseName == '쌀' ? '쌀죽' : baseName;
+                final newDisplayName = subOpt.isNotEmpty ? '$canonicalDisplayBase($subOpt)' : canonicalDisplayBase;
+                final isGrain = c.category == FoodCategory.grain ||
+                    baseName == '쌀' ||
+                    baseName == '현미' ||
+                    baseName == '오트밀' ||
+                    baseName == '보리' ||
+                    baseName == '찹쌀';
+
                 setState(() {
                   final newExp = md.add(Duration(days: sl));
+                  CubeItem targetCube;
 
-                  // 1) baseName과 subOption이 일치하는 실보유 큐브가 이미 있는지 확인
-                  final existingIdx = _cubes.indexWhere((item) =>
+                  // 1) 기존 큐브 재사용 우선:
+                  //    - 곡류(쌀죽/현미/오트밀 등)는 배죽(subOption)이 바뀌어도 기존 카드를 그대로 유지! (ID 보존 → 식단 차감 정상 유지)
+                  //    - 일반 재료는 같은 옵션이거나, 같은 대표 재료 중 재고 0개(소진/예정)인 카드가 있으면 재사용!
+                  int existingIdx = _cubes.indexWhere((item) =>
                       getCanonicalBaseIngredient(item.name) == baseName && item.subOption == subOpt);
+                  if (existingIdx == -1 && isGrain) {
+                    existingIdx = _cubes.indexWhere((item) => getCanonicalBaseIngredient(item.name) == baseName);
+                  }
+                  if (existingIdx == -1) {
+                    existingIdx = _cubes.indexWhere((item) =>
+                        getCanonicalBaseIngredient(item.name) == baseName &&
+                        (item.isPlannedOnly || item.quantity == 0));
+                  }
+
                   if (existingIdx != -1) {
-                    _cubes[existingIdx].addOrMergeBatch(
+                    targetCube = _cubes[existingIdx];
+                    targetCube.name = canonicalDisplayBase;
+                    if (subOpt.isNotEmpty || isGrain) {
+                      targetCube.subOption = subOpt;
+                    }
+                    targetCube.addOrMergeBatch(
                       w,
                       q,
                       md,
@@ -2937,50 +3133,62 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                       replaceExisting: replaceExisting,
                     );
                   } else {
-                    // baseName의 식단 예정(isPlannedOnly) 큐브가 있으면 실물 큐브로 전환
-                    final plannedIdx = _cubes.indexWhere((item) =>
-                        getCanonicalBaseIngredient(item.name) == baseName && item.isPlannedOnly);
-                    if (plannedIdx != -1) {
-                      _cubes[plannedIdx].name = baseName;
-                      _cubes[plannedIdx].subOption = subOpt;
-                      _cubes[plannedIdx].addOrMergeBatch(w, q, md, newExp, replaceExisting: true);
-                    } else {
-                      _cubes.insert(
-                        0,
-                        CubeItem(
-                          id: DateTime.now().millisecondsSinceEpoch.toString(),
-                          name: baseName,
-                          category: c.category,
-                          unitWeight: w,
-                          quantity: q,
-                          madeDate: md,
-                          expireDate: newExp,
-                          subOption: subOpt,
-                          isPlannedOnly: false,
-                        ),
-                      );
-                    }
+                    targetCube = CubeItem(
+                      id: DateTime.now().millisecondsSinceEpoch.toString(),
+                      name: canonicalDisplayBase,
+                      category: c.category,
+                      unitWeight: w,
+                      quantity: q,
+                      madeDate: md,
+                      expireDate: newExp,
+                      subOption: subOpt,
+                      isPlannedOnly: false,
+                    );
+                    _cubes.insert(0, targetCube);
                   }
 
-                  // 2) 예정된 식단 중 이 기본 재료를 사용하는 항목이 있다면 선택한 부위/배죽으로 동기화
+                  // 2) 예정된 식단 중 이 기본 재료를 사용하는 항목의 이름/배죽 및 cubeUsage ID 동기화
                   final now = DateTime.now();
                   final today = DateTime(now.year, now.month, now.day);
                   for (var l in _mealLogs) {
                     final logDay = DateTime(l.time.year, l.time.month, l.time.day);
                     final isUpcoming = logDay.isAfter(today) || (logDay.isAtSameMomentAs(today) && l.isPlanned);
                     if (isUpcoming) {
+                      bool matchedThisMeal = false;
+                      int matchedCount = 0;
                       for (int i = 0; i < l.ingredients.length; i++) {
                         final ing = l.ingredients[i];
                         if (getCanonicalBaseIngredient(ing) == baseName) {
+                          matchedThisMeal = true;
+                          final mC = RegExp(r'\((\d+)개\)').firstMatch(ing);
+                          matchedCount = mC != null ? (int.tryParse(mC.group(1)!) ?? 1) : 1;
                           final match = RegExp(r'\s+(\d+g.*)$').firstMatch(ing);
                           final suffix = match != null ? ' ${match.group(1)}' : ' ${w}g';
                           l.ingredients[i] = '$newDisplayName$suffix';
                         }
                       }
+                      if (matchedThisMeal && !l.cubeUsage.containsKey(targetCube.id)) {
+                        // 같은 baseName의 이전 ID가 있으면 targetCube.id로 교체
+                        final staleIds = l.cubeUsage.keys.where((id) {
+                          final mc = _cubes.where((item) => item.id == id);
+                          return mc.isEmpty || getCanonicalBaseIngredient(mc.first.name) == baseName;
+                        }).toList();
+                        int movedCnt = matchedCount > 0 ? matchedCount : 1;
+                        int? movedW;
+                        for (final sid in staleIds) {
+                          if (sid == targetCube.id) continue;
+                          final oldCnt = l.cubeUsage.remove(sid);
+                          if (oldCnt != null && oldCnt > 0) movedCnt = oldCnt;
+                          final oldW = l.cubeWeights.remove(sid);
+                          if (oldW != null) movedW = oldW;
+                        }
+                        l.cubeUsage[targetCube.id] = movedCnt;
+                        if (movedW != null) l.cubeWeights[targetCube.id] = movedW;
+                      }
                     }
                   }
 
-                  _recordTriedIngredient(baseName, c.category, w);
+                  _recordTriedIngredient(canonicalDisplayBase, c.category, w);
                 });
                 _saveData();
                 if (!silentBatch) {
@@ -3696,66 +3904,84 @@ class _MealLogTabState extends State<MealLogTab> {
           ),
           const SizedBox(height: 12),
 
-          // 3. 실시간 이유식 볼 채우기 게이지
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
-              boxShadow: const [
-                BoxShadow(color: Color(0x06000000), blurRadius: 6, offset: Offset(0, 2)),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Row(
-                      children: [
-                        Text('🥣', style: TextStyle(fontSize: 16)),
-                        SizedBox(width: 6),
-                        Text('이유식 볼 채우기', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
-                      ],
-                    ),
-                    Text(
-                      '${totalG}g / 권장 80g',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900, color: appTextColor),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: Container(
-                    height: 9,
-                    color: const Color(0xFFF1F5F9),
-                    child: Row(
-                      children: [
-                        if (grainG > 0) Expanded(flex: grainG, child: Container(color: const Color(0xFFF59F00))),
-                        if (proteinG > 0) Expanded(flex: proteinG, child: Container(color: const Color(0xFFEF4444))),
-                        if (veggieG > 0) Expanded(flex: veggieG, child: Container(color: const Color(0xFF10B981))),
-                        if (fruitG > 0) Expanded(flex: fruitG, child: Container(color: const Color(0xFF06B6D4))),
-                        if (etcG > 0) Expanded(flex: etcG, child: Container(color: const Color(0xFF868E96))),
-                      ],
+          // 3. 실시간 이유식 볼 채우기 게이지 (단계별 권장량 자동 연동)
+          Builder(builder: (_) {
+            final rec = getRecommendedBowlGrams(currentStage, _selectedMealType);
+            final stageBadgeText = _selectedMealType == MealType.snack ? '간식' : currentStage;
+            final remainFlex = (rec.targetMax - totalG).clamp(0, rec.targetMax);
+            return Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+                boxShadow: const [
+                  BoxShadow(color: Color(0x06000000), blurRadius: 6, offset: Offset(0, 2)),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          const Text('🥣', style: TextStyle(fontSize: 16)),
+                          const SizedBox(width: 6),
+                          const Text('이유식 볼 채우기', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: appLightAccentColor,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              stageBadgeText,
+                              style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: appTextColor),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        '${totalG}g / 권장 ${rec.rangeLabel}',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900, color: appTextColor),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      height: 9,
+                      color: const Color(0xFFF1F5F9),
+                      child: Row(
+                        children: [
+                          if (grainG > 0) Expanded(flex: grainG, child: Container(color: const Color(0xFFF59F00))),
+                          if (proteinG > 0) Expanded(flex: proteinG, child: Container(color: const Color(0xFFEF4444))),
+                          if (veggieG > 0) Expanded(flex: veggieG, child: Container(color: const Color(0xFF10B981))),
+                          if (fruitG > 0) Expanded(flex: fruitG, child: Container(color: const Color(0xFF06B6D4))),
+                          if (etcG > 0) Expanded(flex: etcG, child: Container(color: const Color(0xFF868E96))),
+                          if (remainFlex > 0) Expanded(flex: remainFlex, child: const SizedBox()),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text('곡류 ${grainG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
-                    Text('단백질 ${proteinG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
-                    Text('채소 ${veggieG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
-                    if (fruitG > 0) Text('과일 ${fruitG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
-                  ],
-                ),
-              ],
-            ),
-          ),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('곡류 ${grainG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
+                      Text('단백질 ${proteinG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
+                      Text('채소 ${veggieG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
+                      if (fruitG > 0) Text('과일 ${fruitG}g', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: Color(0xFF64748B))),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          }),
           const SizedBox(height: 12),
 
           // 4. 토핑 큐브 선택 리스트 (카테고리별 접기/펼치기 - 기본 닫힘)
@@ -4667,10 +4893,11 @@ class MealCalendarTab extends StatefulWidget {
   State<MealCalendarTab> createState() => _MealCalendarTabState();
 }
 
-class _MealCalendarTabState extends State<MealCalendarTab> {
+class _MealCalendarTabState extends State<MealCalendarTab> with WidgetsBindingObserver {
   late DateTime _focusedDate;
   late DateTime _selectedDate;
   bool _isRescueDismissed = false;
+  bool _wasAppPaused = false;
 
   final List<String> _skinTags = ['피부 정상', '입주변 붉어짐', '두드러기/발진', '눈 비빔/가려움'];
   final List<String> _stoolTags = ['황금변', '된변', '무른변', '설사', '대변 X'];
@@ -4679,9 +4906,36 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final now = DateTime.now();
     _focusedDate = DateTime(now.year, now.month, now.day);
     _selectedDate = DateTime(now.year, now.month, now.day);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _wasAppPaused = true;
+    } else if (state == AppLifecycleState.resumed && _wasAppPaused) {
+      _wasAppPaused = false;
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      if (mounted) {
+        setState(() {
+          if (!_isSameDay(_selectedDate, today)) {
+            _isRescueDismissed = false;
+          }
+          _focusedDate = today;
+          _selectedDate = today;
+        });
+      }
+    }
   }
 
   bool _isSameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
@@ -4689,12 +4943,31 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
   String _getKoreanWeekday(DateTime d) => ['월', '화', '수', '목', '금', '토', '일'][d.weekday - 1];
 
   List<MealLog> _getLogsForDate(DateTime d) {
-    final list = widget.mealLogs.where((l) => _isSameDay(l.time, d)).toList();
-    list.sort((a, b) {
-      final o = a.mealType.order.compareTo(b.mealType.order);
-      return o != 0 ? o : a.time.compareTo(b.time);
-    });
-    return list;
+    final dayLogs = widget.mealLogs.where((l) => _isSameDay(l.time, d)).toList();
+    int minutesOfDay(DateTime dt) => dt.hour * 60 + dt.minute;
+
+    // 1끼·2끼·3끼는 차수 순서를 유지하고, 간식은 실제 급여 시간 순서에 맞춰 정확한 위치에 배치
+    final regularMeals = dayLogs.where((l) => l.mealType != MealType.snack).toList()
+      ..sort((a, b) {
+        final o = a.mealType.order.compareTo(b.mealType.order);
+        return o != 0 ? o : minutesOfDay(a.time).compareTo(minutesOfDay(b.time));
+      });
+    final snacks = dayLogs.where((l) => l.mealType == MealType.snack).toList()
+      ..sort((a, b) => minutesOfDay(a.time).compareTo(minutesOfDay(b.time)));
+
+    if (snacks.isEmpty) return regularMeals;
+
+    final List<MealLog> result = List<MealLog>.from(regularMeals);
+    for (final snack in snacks) {
+      final sMin = minutesOfDay(snack.time);
+      final insertIdx = result.indexWhere((m) => minutesOfDay(m.time) > sMin);
+      if (insertIdx == -1) {
+        result.add(snack);
+      } else {
+        result.insert(insertIdx, snack);
+      }
+    }
+    return result;
   }
 
   List<String> _getNewIngredients(MealLog log) {
@@ -6178,6 +6451,50 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
     );
   }
 
+  ({Set<String> missingBases, List<String> missingLabels}) _getZeroStockForMeal(MealLog l) {
+    final Set<String> missingBases = {};
+    final List<String> missingLabels = [];
+    if (!l.isPlanned) {
+      return (missingBases: missingBases, missingLabels: missingLabels);
+    }
+
+    for (final ing in l.ingredients) {
+      if (ing.contains('알러지') || ing.contains('알레르기')) continue;
+      final base = getCanonicalBaseIngredient(ing);
+      if (base.isEmpty || missingBases.contains(base)) continue;
+
+      final matching = widget.cubes.where((c) => getCanonicalBaseIngredient(c.name) == base).toList();
+      final totalOwned = matching
+          .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+          .fold(0, (sum, c) => sum + c.quantity);
+
+      // 명시된 증량 예정 용량이 있는데 해당 용량 재고가 0개인 경우도 체크
+      int? missingExplicitWeight;
+      for (final mc in matching) {
+        if ((l.cubeUsage[mc.id] ?? 0) > 0 && l.cubeWeights.containsKey(mc.id)) {
+          final reqW = l.cubeWeights[mc.id]!;
+          final ownedForW = matching
+              .where((c) => !c.isPlannedOnly && c.daysRemaining >= 0)
+              .fold(0, (s, c) => s + c.quantityForWeight(reqW));
+          if (ownedForW <= 0) {
+            missingExplicitWeight = reqW;
+            break;
+          }
+        }
+      }
+
+      if (totalOwned <= 0) {
+        missingBases.add(base);
+        missingLabels.add(base);
+      } else if (missingExplicitWeight != null) {
+        missingBases.add(base);
+        missingLabels.add('$base(${missingExplicitWeight}g)');
+      }
+    }
+
+    return (missingBases: missingBases, missingLabels: missingLabels);
+  }
+
   // 주간 스트립 캘린더 카드 (ui_redesign_preview.html 스타일 100% 구현)
   Widget _buildWeeklyStripCalendar() {
     final monday = DateTime(_focusedDate.year, _focusedDate.month, _focusedDate.day).subtract(Duration(days: _focusedDate.weekday - 1));
@@ -6259,6 +6576,7 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
               final isToday = _isSameDay(d, today);
               final dayLogs = widget.mealLogs.where((l) => _isSameDay(l.time, d)).toList();
               final hasMeal = dayLogs.isNotEmpty;
+              final hasZeroStock = dayLogs.any((l) => _getZeroStockForMeal(l).missingBases.isNotEmpty);
               final hasFirstTry = dayLogs.any((l) => _getNewIngredients(l).isNotEmpty);
               final hasAllergyTest = dayLogs.any((l) => getAllergyTestItemFromMeal(l) != null);
               final weekdayName = _getKoreanWeekday(d);
@@ -6314,9 +6632,11 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                             shape: BoxShape.circle,
                             color: isSelected
                                 ? Colors.white
-                                : (hasAllergyTest
-                                    ? const Color(0xFF7C3AED)
-                                    : (hasFirstTry ? const Color(0xFFF59F00) : (hasMeal ? appPrimaryColor : Colors.transparent))),
+                                : (hasZeroStock
+                                    ? const Color(0xFFEF4444)
+                                    : (hasAllergyTest
+                                        ? const Color(0xFF7C3AED)
+                                        : (hasFirstTry ? const Color(0xFFF59F00) : (hasMeal ? appPrimaryColor : Colors.transparent)))),
                           ),
                         ),
                       ],
@@ -6401,6 +6721,8 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
     final hasNew = news.isNotEmpty;
     final allergyItem = getAllergyTestItemFromMeal(l);
     final conflict = checkNutritionalConflict(l.ingredients);
+    final zeroStock = _getZeroStockForMeal(l);
+    final hasZeroStock = zeroStock.missingBases.isNotEmpty;
     final timeStr = '${l.time.hour.toString().padLeft(2, '0')}:${l.time.minute.toString().padLeft(2, '0')}';
 
     final alertIngredients = widget.triedIngredients.where((t) {
@@ -6416,14 +6738,16 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
         color: Colors.white,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: (allergyItem != null)
-              ? const Color(0xFF8B5CF6)
-              : (conflict != null
-                  ? const Color(0xFFF59E0B)
-                  : (hasNew
+          color: hasZeroStock
+              ? const Color(0xFFEF4444)
+              : ((allergyItem != null)
+                  ? const Color(0xFF8B5CF6)
+                  : (conflict != null
                       ? const Color(0xFFF59E0B)
-                      : (alertIngredients.isNotEmpty ? const Color(0xFFEF4444) : const Color(0xFFE2E8F0)))),
-          width: (allergyItem != null || conflict != null || hasNew || alertIngredients.isNotEmpty) ? 1.5 : 1.0,
+                      : (hasNew
+                          ? const Color(0xFFF59E0B)
+                          : (alertIngredients.isNotEmpty ? const Color(0xFFEF4444) : const Color(0xFFE2E8F0))))),
+          width: (hasZeroStock || allergyItem != null || conflict != null || hasNew || alertIngredients.isNotEmpty) ? 1.5 : 1.0,
         ),
         boxShadow: const [
           BoxShadow(color: Color(0x06000000), blurRadius: 6, offset: Offset(0, 2)),
@@ -6432,6 +6756,70 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // 0. 재고 0개 큐브 긴급 경고 배너 (예정 식단에서 준비 안 된 재료 사전 안내)
+          if (hasZeroStock) ...[
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF1F2),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFFECDD3)),
+              ),
+              child: Row(
+                children: [
+                  const Text('🚨', style: TextStyle(fontSize: 12)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '큐브 없음 (0개): ${zeroStock.missingLabels.join(", ")}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFBE123C),
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  InkWell(
+                    onTap: () => _showEditMealDialog(l),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: const Color(0xFFFDA4AF)),
+                      ),
+                      child: const Text(
+                        '대체',
+                        style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: Color(0xFFBE123C)),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  InkWell(
+                    onTap: () => widget.onSwitchTab(1),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE11D48),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: const Text(
+                        '제작 →',
+                        style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: Colors.white),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
           // 1. 알레르기 테스트 컴팩트 1줄 배너 (클릭 시 전용 팝업)
           if (allergyItem != null) ...[
             Container(
@@ -6734,38 +7122,58 @@ class _MealCalendarTabState extends State<MealCalendarTab> {
                     ],
                   ),
                 ),
-              ...l.ingredients
-                  .where((ing) {
-                    if (ing.contains('알러지') || ing.contains('알레르기')) return false;
-                    final trimmed = ing.trim();
-                    final foodPart = trimmed
-                        .replaceAll(RegExp(r'\s*\d+g.*$'), '')
-                        .replaceAll(RegExp(r'\s*\(\d+개\)'), '')
-                        .replaceAll(RegExp(r'\s*\(\d+배죽\)'), '')
-                        .replaceAll(RegExp(r'\s*\d+개'), '')
-                        .trim();
-                    return foodPart.isNotEmpty && !RegExp(r'^\d+g').hasMatch(foodPart) && !RegExp(r'^\d+개').hasMatch(foodPart);
-                  })
-                  .map((ing) {
+              ...(() {
+                final validIngs = l.ingredients.where((ing) {
+                  if (ing.contains('알러지') || ing.contains('알레르기')) return false;
+                  final trimmed = ing.trim();
+                  final foodPart = trimmed
+                      .replaceAll(RegExp(r'\s*\d+g.*$'), '')
+                      .replaceAll(RegExp(r'\s*\(\d+개\)'), '')
+                      .replaceAll(RegExp(r'\s*\(\d+배죽\)'), '')
+                      .replaceAll(RegExp(r'\s*\d+개'), '')
+                      .trim();
+                  return foodPart.isNotEmpty && !RegExp(r'^\d+g').hasMatch(foodPart) && !RegExp(r'^\d+개').hasMatch(foodPart);
+                }).toList();
+
+                int getIngSortOrder(String ing) {
+                  final base = getCanonicalBaseIngredient(ing);
+                  final matched = widget.cubes.where((c) => getCanonicalBaseIngredient(c.name) == base);
+                  if (matched.isNotEmpty) {
+                    return matched.first.category.sortOrder;
+                  }
+                  return guessCategoryByName(base).sortOrder;
+                }
+
+                validIngs.sort((a, b) => getIngSortOrder(a).compareTo(getIngSortOrder(b)));
+                return validIngs;
+              })().map((ing) {
                 final cleanName = ing.split(' ').first.replaceAll(RegExp(r'\(.*\)'), '').trim();
+                final baseIng = getCanonicalBaseIngredient(ing);
+                final isZero = zeroStock.missingBases.contains(baseIng);
                 final isNew = news.contains(cleanName);
                 final emoji = getFoodEmoji(cleanName);
 
                 return Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                   decoration: BoxDecoration(
-                    color: isNew ? appLightAccentColor : const Color(0xFFF8FAFC),
+                    color: isZero
+                        ? const Color(0xFFFFF1F2)
+                        : (isNew ? appLightAccentColor : const Color(0xFFF8FAFC)),
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(
-                      color: isNew ? appPrimaryColor.withOpacity(0.4) : const Color(0xFFE2E8F0),
+                      color: isZero
+                          ? const Color(0xFFFDA4AF)
+                          : (isNew ? appPrimaryColor.withOpacity(0.4) : const Color(0xFFE2E8F0)),
                     ),
                   ),
                   child: Text(
-                    '$emoji $ing',
+                    isZero ? '$emoji $ing · 없음' : '$emoji $ing',
                     style: TextStyle(
                       fontSize: 10.5,
-                      fontWeight: isNew ? FontWeight.bold : FontWeight.w500,
-                      color: isNew ? appTextColor : const Color(0xFF334155),
+                      fontWeight: (isZero || isNew) ? FontWeight.bold : FontWeight.w500,
+                      color: isZero
+                          ? const Color(0xFFBE123C)
+                          : (isNew ? appTextColor : const Color(0xFF334155)),
                     ),
                   ),
                 );
@@ -7106,7 +7514,7 @@ class _CubeStorageHubTabState extends State<CubeStorageHubTab> {
       cubes: widget.cubes,
       mealLogs: widget.mealLogs,
       triedIngredients: widget.triedIngredients,
-    ).length;
+    ).where((i) => i.priorityTier < 4).length;
   }
 
   @override
@@ -8469,7 +8877,7 @@ class _CubeStockTabState extends State<CubeStockTab> {
 // ==========================================
 // 4. 제작 필요 화면 (RestockPlanTab)
 // ==========================================
-enum RestockFilter { all, owned, unowned }
+enum RestockFilter { all, owned, unowned, unplanned }
 
 class RestockPlanTab extends StatefulWidget {
   final List<CubeItem> cubes;
@@ -8490,7 +8898,7 @@ class RestockPlanTab extends StatefulWidget {
   });
 
   /// 제작이 급한 순서대로 제작 필요 목록 계산 (보관함 배지 개수와 100% 동일 로직 공유)
-  static List<_PlanDisplayItem> computeItems({
+  static List<RestockPlanItem> computeItems({
     required List<CubeItem> cubes,
     required List<MealLog> mealLogs,
     required List<TriedIngredient> triedIngredients,
@@ -8525,7 +8933,7 @@ class RestockPlanTab extends StatefulWidget {
 
     int dayDiff(DateTime dt) => DateTime(dt.year, dt.month, dt.day).difference(today).inDays;
 
-    List<_PlanDisplayItem> items = [];
+    List<RestockPlanItem> items = [];
 
     for (var base in allBases) {
       final matchingCubes = cubes.where((c) => getCanonicalBaseIngredient(c.name) == base).toList();
@@ -8628,7 +9036,7 @@ class RestockPlanTab extends StatefulWidget {
           subOption: recentSubOption,
           isPlannedOnly: true,
         );
-        items.add(_PlanDisplayItem(
+        items.add(RestockPlanItem(
           cube: upgradeCube,
           urgency: '📈 ${reqW}g 증량 · $dLabel',
           deadline: '${firstDt.month}월 ${firstDt.day}일 식단 (2주 이내 ${reqW}g × ${needQty}개 필요)',
@@ -8681,7 +9089,7 @@ class RestockPlanTab extends StatefulWidget {
               : (d <= 0 ? '🔥 오늘 필요' : (d == 1 ? '🔥 내일 필요' : '📅 D-$d 필요'));
           final int tier = (d <= 1 || hasExpiredInFreezer) ? 0 : (d == 2 ? 1 : 3);
           final bool highlight = d <= 2 || hasExpiredInFreezer;
-          items.add(_PlanDisplayItem(
+          items.add(RestockPlanItem(
             cube: representativeCube,
             urgency: urgLabel,
             deadline: '${nextUse.month}월 ${nextUse.day}일 식단 (2주 이내 ${primaryWeight}g × ${totalNeedQty}개 필요)',
@@ -8697,7 +9105,7 @@ class RestockPlanTab extends StatefulWidget {
             suggestedQty: totalNeedQty > 0 ? totalNeedQty : null,
           ));
         } else if (hasExpiredInFreezer) {
-          items.add(_PlanDisplayItem(
+          items.add(RestockPlanItem(
             cube: representativeCube,
             urgency: '⏳ 기한 만료',
             deadline: '보관기한 만료(D+${-minDaysRemaining}) · 새로 제작 필요',
@@ -8711,7 +9119,7 @@ class RestockPlanTab extends StatefulWidget {
           ));
         } else {
           // 계획 없으면서 큐브가 없는 항목 → 최하단 + 테두리 없음!
-          items.add(_PlanDisplayItem(
+          items.add(RestockPlanItem(
             cube: representativeCube,
             urgency: '예정 없음',
             deadline: '재고 0개 · 예정된 식단 없음',
@@ -8756,7 +9164,7 @@ class RestockPlanTab extends StatefulWidget {
         final dl = shortageDate != null
             ? '보관기한 임박($expTag) · ${shortageDate.month}/${shortageDate.day} 부족 예정 (잔여 ${totalOwnedQty}개)'
             : '보관기한 임박($expTag) · 잔여 ${totalOwnedQty}개 (신선 재제작 권장)';
-        items.add(_PlanDisplayItem(
+        items.add(RestockPlanItem(
           cube: representativeCube,
           urgency: combinedUrg,
           deadline: dl,
@@ -8780,7 +9188,7 @@ class RestockPlanTab extends StatefulWidget {
         // 오늘~내일 부족: Tier 0 / 모레(D-2) 부족: Tier 1 / 잔여 3개 이하: Tier 2 / D-3+ 여유 부족: Tier 3(테두리 X)
         final int tier = d <= 1 ? 0 : (d == 2 ? 1 : (isLowStock ? 2 : 3));
         final bool highlight = d <= 2 || isLowStock;
-        items.add(_PlanDisplayItem(
+        items.add(RestockPlanItem(
           cube: representativeCube,
           urgency: urgLabel,
           deadline: '${shortageDate.month}월 ${shortageDate.day}일 부족 (잔여 ${totalOwnedQty}개 · 2주 내 ${lackQty}개 부족)',
@@ -8802,7 +9210,7 @@ class RestockPlanTab extends StatefulWidget {
       if (totalOwnedQty <= 3) {
         final nextUse = matchedLogs.isNotEmpty ? matchedLogs.first.time : null;
         final d = nextUse != null ? dayDiff(nextUse) : 500;
-        items.add(_PlanDisplayItem(
+        items.add(RestockPlanItem(
           cube: representativeCube,
           urgency: '⚠️ 잔여 ${totalOwnedQty}개',
           deadline: nextUse != null
@@ -8859,9 +9267,15 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
       builder: (ctx) => StatefulBuilder(
         builder: (context, setDState) {
           final typedWeight = int.tryParse(weightCtrl.text.trim()) ?? c.unitWeight;
+          final isGrain = c.category == FoodCategory.grain ||
+              baseName == '쌀' ||
+              baseName == '현미' ||
+              baseName == '오트밀' ||
+              baseName == '보리' ||
+              baseName == '찹쌀';
           final existingOwned = widget.cubes.where((item) =>
               getCanonicalBaseIngredient(item.name) == baseName &&
-              item.subOption == selectedSubOption &&
+              (isGrain || item.subOption == selectedSubOption) &&
               !item.isPlannedOnly &&
               item.quantity > 0).toList();
           final existingCube = existingOwned.isNotEmpty ? existingOwned.first : null;
@@ -9230,7 +9644,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
     );
   }
 
-  void _simulateBatchRestock(List<_PlanDisplayItem> items) {
+  void _simulateBatchRestock(List<RestockPlanItem> items) {
     for (var item in items) {
       final qty = (item.suggestedQty != null && item.suggestedQty! > 0) ? item.suggestedQty! : 6;
       widget.onRestock(item.cube, item.cube.unitWeight, qty, DateTime.now(), 14, item.cube.subOption, false, true);
@@ -9268,6 +9682,56 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
     );
   }
 
+  void _showRestockGuideDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.info_outline_rounded, color: Color(0xFF0F766E), size: 20),
+            SizedBox(width: 8),
+            Text('제작 필요 정렬 & 표시 기준', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+          ],
+        ),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('📅 집계 범위: 2주(14일) 이내 식단 기준', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
+            SizedBox(height: 3),
+            Text('냉동 큐브 소비기한(14일) 내 먹일 수량만 계산하여 낭비를 방지합니다.', style: TextStyle(fontSize: 11.5, color: Color(0xFF475569), height: 1.4)),
+            SizedBox(height: 10),
+            Text('📌 시급도 정렬 순서', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
+            SizedBox(height: 3),
+            Text(
+              '1. 내일 필요·부족 / 보관기한 임박 (최상단)\n'
+              '2. 모레(D-2) 필요·부족 임박\n'
+              '3. 보유 잔여 3개 이하\n'
+              '4. D-3 이후 여유 있는 예정 식단',
+              style: TextStyle(fontSize: 11.5, color: Color(0xFF475569), height: 1.5),
+            ),
+            SizedBox(height: 10),
+            Text('🎨 테두리 강조 & 예정 없음 숨김', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Color(0xFF0F172A))),
+            SizedBox(height: 3),
+            Text(
+              '• 긴급 항목(오늘~D-2 임박, 기한 임박, 잔여 3개 이하)만 테두리가 표시됩니다.\n'
+              '• 식단 계획이 없는 재고 0개 재료는 상단 [예정 없음] 탭에서 별도로 확인할 수 있습니다.',
+              style: TextStyle(fontSize: 11.5, color: Color(0xFF475569), height: 1.45),
+            ),
+          ],
+        ),
+        actions: [
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: appPrimaryColor, foregroundColor: Colors.white),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final items = RestockPlanTab.computeItems(
@@ -9276,30 +9740,43 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
       triedIngredients: widget.triedIngredients,
     );
 
-    final filteredItems = items.where((i) {
-      if (_filter == RestockFilter.owned) return !i.isUnowned;
-      if (_filter == RestockFilter.unowned) return i.isUnowned;
-      return true;
-    }).toList();
+    final activeItems = items.where((i) => i.priorityTier < 4).toList();
+    final unplannedItems = items.where((i) => i.priorityTier == 4).toList();
+
+    final filteredItems = _filter == RestockFilter.unplanned
+        ? unplannedItems
+        : activeItems.where((i) {
+            if (_filter == RestockFilter.owned) return !i.isUnowned;
+            if (_filter == RestockFilter.unowned) return i.isUnowned;
+            return true;
+          }).toList();
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Filter pills
-          Row(
-            children: [
-              _buildFilterButton('전체', RestockFilter.all),
-              const SizedBox(width: 6),
-              _buildFilterButton('보유', RestockFilter.owned),
-              const SizedBox(width: 6),
-              _buildFilterButton('미보유', RestockFilter.unowned),
-            ],
+          // Filter pills (예정 없는 0개 큐브는 별도 칩으로 분리 숨김)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _buildFilterButton('전체', RestockFilter.all),
+                const SizedBox(width: 6),
+                _buildFilterButton('보유', RestockFilter.owned),
+                const SizedBox(width: 6),
+                _buildFilterButton('미보유', RestockFilter.unowned),
+                const SizedBox(width: 6),
+                _buildFilterButton(
+                  unplannedItems.isNotEmpty ? '예정 없음 (${unplannedItems.length})' : '예정 없음',
+                  RestockFilter.unplanned,
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 10),
 
-          // Header Box with Total Count & Batch Restock Button
+          // Header Box with Total Count + Info Icon & Batch Restock Button
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             decoration: BoxDecoration(
@@ -9309,15 +9786,31 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('총 ${filteredItems.length}가지 큐브 제작 필요', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF0F172A))),
-                    const SizedBox(height: 1),
-                    const Text('2주 이내 식단 기준 · 내일 필요·기한 임박 → D-2 → 잔여 3개 이하 순', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
-                  ],
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          _filter == RestockFilter.unplanned
+                              ? '식단 예정 없는 미보유 ${filteredItems.length}가지'
+                              : '총 ${filteredItems.length}가지 큐브 제작 필요',
+                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF0F172A)),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      InkWell(
+                        onTap: _showRestockGuideDialog,
+                        borderRadius: BorderRadius.circular(12),
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(Icons.info_outline_rounded, size: 16, color: Color(0xFF64748B)),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                if (filteredItems.isNotEmpty)
+                if (filteredItems.isNotEmpty && _filter != RestockFilter.unplanned)
                   InkWell(
                     onTap: () => _simulateBatchRestock(filteredItems),
                     borderRadius: BorderRadius.circular(10),
@@ -9514,7 +10007,7 @@ class _RestockPlanTabState extends State<RestockPlanTab> {
   }
 }
 
-class _PlanDisplayItem {
+class RestockPlanItem {
   final CubeItem cube;
   final String? urgency;
   final String deadline;
@@ -9527,7 +10020,7 @@ class _PlanDisplayItem {
   final bool isFirstTry;
   final int? suggestedQty;
 
-  _PlanDisplayItem({
+  RestockPlanItem({
     required this.cube,
     this.urgency,
     required this.deadline,
